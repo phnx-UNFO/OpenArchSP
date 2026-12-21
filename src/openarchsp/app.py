@@ -2972,11 +2972,13 @@ class MainWindow(QMainWindow):
             tip = (midpoint[0] + ux * size, midpoint[1] + uy * size)
             back = (midpoint[0] - ux * size * 0.6, midpoint[1] - uy * size * 0.6)
             modelspace.add_solid(
-                (tip[0] * scale, tip[1] * scale),
-                ((back[0] + nx * size * 0.55) * scale,
-                 (back[1] + ny * size * 0.55) * scale),
-                ((back[0] - nx * size * 0.55) * scale,
-                 (back[1] - ny * size * 0.55) * scale),
+                [
+                    (tip[0] * scale, tip[1] * scale),
+                    ((back[0] + nx * size * 0.55) * scale,
+                     (back[1] + ny * size * 0.55) * scale),
+                    ((back[0] - nx * size * 0.55) * scale,
+                     (back[1] - ny * size * 0.55) * scale),
+                ],
                 dxfattribs={"layer": direction_layers[gear_reverse]},
             )
 

@@ -41,6 +41,7 @@ class EditableProjectTests(unittest.TestCase):
                 window.load_drawing(str(original))
                 window.active_path.name = "Entry"
                 window.route_points.extend([(0, 0), (0, 20), (20, 20)])
+                window.active_path.reverse_segments.extend([False, False])
                 window.active_path.vehicle_stations.append(0.4)
                 window.speed_spin.setValue(3.5)
                 window.new_swept_path()
@@ -48,6 +49,7 @@ class EditableProjectTests(unittest.TestCase):
                 window.length_spin.setValue(8.125)
                 window.active_path.name = "Exit"
                 window.route_points.extend([(0, 10), (30, 10)])
+                window.active_path.reverse_segments.append(False)
                 window.wheels_visible.setChecked(False)
                 with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
                     self.assertTrue(window.save_editable_project())

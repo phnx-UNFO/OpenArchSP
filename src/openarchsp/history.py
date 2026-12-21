@@ -18,6 +18,9 @@ class PathState:
     reverse_segments: tuple
     stations: tuple
     settings: PathSettings
+    start_heading_deg: float | None = None
+    start_steer_deg: float = 0.0
+    end_steer_deg: float | None = None
 
 
 @dataclass(frozen=True)

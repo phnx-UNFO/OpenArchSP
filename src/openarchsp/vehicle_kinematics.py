@@ -554,6 +554,59 @@ def _coupling_strip(
     )
 
 
+def static_combination_poses(
+    geometry: CombinationGeometry, steer_point: Point, heading_rad: float
+) -> list[tuple[Point, float]]:
+    """Reference point and heading of every unit for a stationary, straight combination.
+
+    ``steer_point`` is the lead unit's steer-axle centre, matching the first
+    waypoint of a steer-axle path.
+    """
+    reference = _sub(steer_point, _scale(_unit(heading_rad), geometry.steer_axle_m))
+    poses = [(reference, heading_rad)]
+    for towing, trailer in zip(geometry.units, geometry.units[1:]):
+        hitch = _sub(poses[-1][0], _scale(_unit(heading_rad), towing.rear_hitch_m))
+        poses.append((_sub(hitch, _scale(_unit(heading_rad), trailer.front_hitch_m)), heading_rad))
+    return poses
+
+
+def lead_in_route(
+    route: Sequence[Point],
+    reverse_segments: Sequence[bool],
+    start_heading_rad: float | None,
+    lead_in_m: float,
+) -> tuple[list[Point], list[bool]]:
+    """Make the route leave its first waypoint along a placed vehicle's heading.
+
+    ``start_heading_rad`` is the direction the vehicle body faces. The first leg
+    is driven forward or in reverse according to ``reverse_segments[0]``. When
+    the first leg does not already leave along that travel direction, a lead-in
+    waypoint is inserted straight ahead of (or behind) the vehicle so the
+    rounded target path starts tangent to the placed body.
+    """
+    points = [(float(x), float(y)) for x, y in route]
+    directions = list(reverse_segments)
+    if start_heading_rad is None or len(points) < 2 or not directions:
+        return points, directions
+    travel = start_heading_rad + (math.pi if directions[0] else 0.0)
+    leg = _sub(points[1], points[0])
+    leg_length = math.hypot(*leg)
+    if leg_length <= 1e-9:
+        return points, directions
+    turn = _wrap_angle(math.atan2(leg[1], leg[0]) - travel)
+    if abs(turn) < math.radians(0.5):
+        return points, directions
+    if abs(turn) > math.radians(170):
+        gear = "reverse" if directions[0] else "forward"
+        raise ValueError(
+            f"Waypoint 2 lies behind the placed vehicle for {gear} travel. "
+            "Change the first leg's gear, rotate the vehicle or move waypoint 2."
+        )
+    distance = min(max(lead_in_m, 0.1), leg_length * 0.5)
+    lead_in = _add(points[0], _scale(_unit(travel), distance))
+    return [points[0], lead_in, *points[1:]], [directions[0], *directions]
+
+
 def simulate_combination(
     route: Sequence[Point],
     geometry: CombinationGeometry,
@@ -568,6 +621,9 @@ def simulate_combination(
     reverse_segments: Sequence[bool] | None = None,
     dry_steering: bool = False,
     max_poses: int = 60_000,
+    start_heading_rad: float | None = None,
+    start_steer_deg: float = 0.0,
+    end_steer_deg: float | None = None,
 ) -> SimulationResult:
     """Simulate a vehicle combination moving forward or in reverse.
 
@@ -577,22 +633,32 @@ def simulate_combination(
     stationary and do not limit the spatial path. In reverse, the
     lead body starts facing opposite the route direction and travels backward;
     towed units follow their couplings with a no-lateral-slip rear axle constraint.
+
+    ``start_heading_rad`` fixes the lead body's initial heading (a placed
+    vehicle) and ``start_steer_deg`` its initial centre road-wheel angle.
+    ``end_steer_deg`` sets the road wheels to that angle while stopped at the
+    final waypoint; it changes the final pose only, not the travelled path.
     """
     geometry.validate()
     if speed_kmh <= 0 or lock_to_lock_s <= 0 or integration_step_s <= 0:
         raise ValueError("Speed, steering lock-to-lock time and integration step must be positive.")
     if envelope_pose_stride < 1:
         raise ValueError("Envelope pose stride must be at least one.")
-    target_samples = smooth_steer_axle_path(route, corner_radius_m, spacing_m)
-    if len(target_samples) > max_poses:
-        raise ValueError("This path exceeds the simulation pose limit; increase sampling spacing.")
-    projection_segments = _prepare_path_projection(target_samples)
     if reverse_segments is None:
         reverse_segments = [reverse] * (len(route) - 1)
     if len(reverse_segments) != len(route) - 1:
         raise ValueError("Travel directions must be provided for each route segment.")
     if not all(isinstance(value, bool) for value in reverse_segments):
         raise ValueError("Route segment directions must be boolean values.")
+    if start_heading_rad is not None:
+        route, reverse_segments = lead_in_route(
+            route, reverse_segments, start_heading_rad,
+            max(corner_radius_m * 0.75, geometry.steer_axle_m),
+        )
+    target_samples = smooth_steer_axle_path(route, corner_radius_m, spacing_m)
+    if len(target_samples) > max_poses:
+        raise ValueError("This path exceeds the simulation pose limit; increase sampling spacing.")
+    projection_segments = _prepare_path_projection(target_samples)
 
     # Associate smoothed target samples with their source polyline leg. The
     # smoothing algorithm rounds corners, so use a forward-only nearest-leg
@@ -628,8 +694,11 @@ def simulate_combination(
 
     initial_reverse = reverse_segments[0]
     direction_sign = -1.0 if initial_reverse else 1.0
-    heading = target_samples[0].heading_rad + (math.pi if initial_reverse else 0.0)
-    steering_angle = 0.0
+    heading = (
+        start_heading_rad if start_heading_rad is not None
+        else target_samples[0].heading_rad + (math.pi if initial_reverse else 0.0)
+    )
+    steering_angle = min(maximum_steer, max(-maximum_steer, math.radians(start_steer_deg)))
     rear_axle = _sub(target_samples[0].point, _scale(_unit(heading), geometry.steer_axle_m))
     lead_poses: list[tuple[Point, float]] = [(rear_axle, heading)]
     steering: list[float] = [steering_angle]
@@ -698,6 +767,12 @@ def simulate_combination(
         steering.append(next_steering)
         rear_axle, heading, steering_angle = next_rear_axle, next_heading, next_steering
 
+    # Steering changes made while stopped at the end are not travel and are
+    # left out of the steering-rate check.
+    travel_steering = list(steering)
+    if end_steer_deg is not None:
+        steering[-1] = min(maximum_steer, max(-maximum_steer, math.radians(end_steer_deg)))
+
     samples = tuple(
         RouteSample(point, body_heading + angle, 0.0, distance)
         for point, (_rear, body_heading), angle, distance in zip(
@@ -729,11 +804,11 @@ def simulate_combination(
 
     max_steer_rate = 0.0 if dry_steering else max(
         (
-            abs(steering[index + 1] - steering[index])
+            abs(travel_steering[index + 1] - travel_steering[index])
             / dt
             * 180
             / math.pi
-            for index in range(len(steering) - 1)
+            for index in range(len(travel_steering) - 1)
         ),
         default=0.0,
     )

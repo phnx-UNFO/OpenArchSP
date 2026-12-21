@@ -11,7 +11,9 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from openarchsp.vehicle_kinematics import CombinationGeometry, SimulationResult, simulate_combination
+from openarchsp.vehicle_kinematics import (
+    CombinationGeometry, SimulationResult, lead_in_route, simulate_combination
+)
 from openarchsp.vehicles import VehicleDefinition
 from openarchsp.swept_path import swept_footprint
 from shapely.affinity import scale as scale_geometry
@@ -45,11 +47,39 @@ class SweptPathDocument:
     settings: PathSettings | None = None
     detailed: bool = False
     clearance_summary: dict | None = None
+    # Placed-vehicle start pose. ``None`` keeps the original behaviour where the
+    # vehicle starts aligned with the first leg.
+    start_heading_deg: float | None = None
+    start_steer_deg: float = 0.0
+    # Road-wheel angle set while stopped at the last waypoint; ``None`` keeps
+    # the angle the vehicle arrives with.
+    end_steer_deg: float | None = None
+
+
+@dataclass(frozen=True)
+class PathPose:
+    """Start and end vehicle state passed to the simulation."""
+
+    start_heading_deg: float | None = None
+    start_steer_deg: float = 0.0
+    end_steer_deg: float | None = None
+
+    @classmethod
+    def of(cls, path: "SweptPathDocument") -> "PathPose":
+        return cls(path.start_heading_deg, path.start_steer_deg, path.end_steer_deg)
 
 
 def calculate_path(route, geometry, settings: PathSettings, units: float, fast: bool,
-                   reverse_segments=None):
+                   reverse_segments=None, pose: PathPose | None = None):
+    pose = pose or PathPose()
+    heading = None if pose.start_heading_deg is None else math.radians(pose.start_heading_deg)
     if geometry is None:
+        directions = list(reverse_segments) if reverse_segments is not None else (
+            [settings.reverse] * max(0, len(route) - 1))
+        route, _directions = lead_in_route(
+            route, directions, heading,
+            max(settings.corner_radius * 0.75, settings.length * 0.5) * units,
+        )
         return None, swept_footprint(route, settings.length * units, settings.width * units,
                                      max(0.25 * units, 1e-6))
     result = simulate_combination(
@@ -61,6 +91,8 @@ def calculate_path(route, geometry, settings: PathSettings, units: float, fast: 
         reverse=settings.reverse,
         reverse_segments=reverse_segments,
         integration_step_s=0.32 if fast else 0.05, envelope_pose_stride=4 if fast else 1,
+        start_heading_rad=heading, start_steer_deg=pose.start_steer_deg,
+        end_steer_deg=pose.end_steer_deg,
     )
     return result, scale_geometry(result.envelope, xfact=units, yfact=units, origin=(0, 0))
 
@@ -82,7 +114,9 @@ def save_project(target: Path, background: Path, project: Project) -> None:
         paths.append(dict(id=path.id, name=path.name, vehicle_id=path.vehicle_id,
                           color=path.color, points=path.points,
                           reverse_segments=path.reverse_segments, stations=path.vehicle_stations,
-                          settings=asdict(path.settings), clearance_summary=path.clearance_summary))
+                          settings=asdict(path.settings), clearance_summary=path.clearance_summary,
+                          start_heading_deg=path.start_heading_deg,
+                          start_steer_deg=path.start_steer_deg, end_steer_deg=path.end_steer_deg))
     used = {path.vehicle_id for path in project.paths}
     manifest = dict(version=1, paths=paths, active_id=project.active_id, units=project.units,
                     vehicles=[project.vehicles[key].to_dict() for key in sorted(used)],
@@ -133,6 +167,13 @@ def load_project(source: Path, background: Path) -> Project:
                         for key in ("length", "width", "corner_radius", "speed", "steering_limit", "lock_to_lock")
                     )):
                 raise ValueError("Invalid swept path in project.")
+            start_heading = entry.get("start_heading_deg")
+            start_heading = None if start_heading is None else float(start_heading)
+            start_steer = float(entry.get("start_steer_deg", 0.0))
+            end_steer = entry.get("end_steer_deg")
+            end_steer = None if end_steer is None else float(end_steer)
+            if not all(math.isfinite(v) for v in (start_steer, end_steer or 0.0, start_heading or 0.0)):
+                raise ValueError("Invalid swept path start or end pose.")
             for key in ("id", "name", "color"):
                 if not isinstance(entry[key], str) or not entry[key]:
                     raise ValueError("Invalid swept path details.")
@@ -140,7 +181,9 @@ def load_project(source: Path, background: Path) -> Project:
                                            entry["color"], points, reverse_segments=reverse_segments,
                                            vehicle_stations=stations,
                                            settings=settings, simulation_scale=units,
-                                           clearance_summary=entry.get("clearance_summary")))
+                                           clearance_summary=entry.get("clearance_summary"),
+                                           start_heading_deg=start_heading,
+                                           start_steer_deg=start_steer, end_steer_deg=end_steer))
         ids = {path.id for path in paths}
         if len(ids) != len(paths) or data["active_id"] not in ids:
             raise ValueError("Invalid project path selection.")

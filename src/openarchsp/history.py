@@ -32,6 +32,9 @@ class EditorState:
     vehicles: dict
     geometries: dict
     display: tuple[bool, ...]
+    snapshot_frame: tuple | None = None
+    parking: tuple = ()
+    templates: tuple = ()
 
 
 class EditCommand(QUndoCommand):

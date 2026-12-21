@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from collections.abc import Callable
 
-from openarchsp.project import calculate_path, load_project
+from openarchsp.project import PathPose, calculate_path, load_project
 
 import ezdxf
 from ezdxf.document import Drawing
@@ -143,7 +143,7 @@ def prepare_background(source: Path, directory: Path, progress: Callable[[str, i
                 try:
                     path.simulation_result, path.envelope_geometry = calculate_path(
                         path.points, geometry, path.settings, project.units, False,
-                        path.reverse_segments,
+                        path.reverse_segments, PathPose.of(path),
                     )
                     path.detailed = True
                 except ValueError as error:

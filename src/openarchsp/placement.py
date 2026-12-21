@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from openarchsp import theme
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPainterPathStroker, QPen, QTransform
 from PySide6.QtWidgets import (
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGraphicsItem,
     QGraphicsPathItem,
+    QGraphicsRectItem,
     QGraphicsSimpleTextItem,
     QHBoxLayout,
     QLabel,
@@ -29,6 +31,8 @@ from openarchsp.vehicle_kinematics import CombinationGeometry, static_combinatio
 
 START_WAYPOINT_COLOR = "#3fbf6f"
 END_WAYPOINT_COLOR = "#f39c32"
+# Outline of the vehicle drawn at the selected waypoint.
+SELECTED_POSE_COLOR = "#ffd166"
 ACCENT = "#8fcbb7"
 UNIT_COLORS = ("#f2f4f5", "#c9d0d5", "#aeb7be", "#e3e7eb")
 
@@ -63,6 +67,178 @@ def _polygon_path(points: list[Point], scale: float) -> QPainterPath:
     return path
 
 
+FORWARD_ARROW_COLOR = "#8fcbb7"
+REVERSE_ARROW_COLOR = "#f39c32"
+
+
+def _to_scene(point: Point, scale: float) -> QPointF:
+    return QPointF(point[0] * scale, -point[1] * scale)
+
+
+def body_path(reference: Point, heading: float, front: float, rear: float, width: float,
+              scale: float, *, rounded_front: bool) -> QPainterPath:
+    """Outline of one unit; the lead unit gets a rounded front bumper."""
+    forward = (math.cos(heading), math.sin(heading))
+    normal = (-forward[1], forward[0])
+
+    def at(along: float, across: float) -> QPointF:
+        return _to_scene((reference[0] + forward[0] * along + normal[0] * across,
+                          reference[1] + forward[1] * along + normal[1] * across), scale)
+
+    half = width / 2
+    path = QPainterPath()
+    path.moveTo(at(-rear, half))
+    if rounded_front:
+        # The nose stays inside the unit's length; only its corners are drawn back.
+        r = min(0.5 * half, 0.15 * (front + rear))
+        path.lineTo(at(front - r, half))
+        path.cubicTo(at(front - r * 0.2, half), at(front, half * 0.5), at(front, 0.0))
+        path.cubicTo(at(front, -half * 0.5), at(front - r * 0.2, -half), at(front - r, -half))
+    else:
+        path.lineTo(at(front, half))
+        path.lineTo(at(front, -half))
+    path.lineTo(at(-rear, -half))
+    path.closeSubpath()
+    return path
+
+
+def travel_arrow_path(reference: Point, heading: float, front: float, rear: float, width: float,
+                      scale: float, direction: float) -> QPainterPath:
+    """Block arrow in the middle of a unit pointing the way it moves."""
+    forward = (math.cos(heading), math.sin(heading))
+    normal = (-forward[1], forward[0])
+    centre = (front - rear) / 2
+    length = min(0.42 * (front + rear), 1.25 * width)
+    head = 0.42 * length
+    head_half = 0.24 * width
+    shaft_half = 0.08 * width
+    sign = 1.0 if direction >= 0 else -1.0
+
+    def at(along: float, across: float) -> QPointF:
+        along = centre + sign * along
+        return _to_scene((reference[0] + forward[0] * along + normal[0] * across,
+                          reference[1] + forward[1] * along + normal[1] * across), scale)
+
+    path = QPainterPath()
+    path.moveTo(at(-length / 2, shaft_half))
+    path.lineTo(at(length / 2 - head, shaft_half))
+    path.lineTo(at(length / 2 - head, head_half))
+    path.lineTo(at(length / 2, 0.0))
+    path.lineTo(at(length / 2 - head, -head_half))
+    path.lineTo(at(length / 2 - head, -shaft_half))
+    path.lineTo(at(-length / 2, -shaft_half))
+    path.closeSubpath()
+    return path
+
+
+def _wheel_item(centre: Point, heading: float, scale: float, tooltip: str) -> QGraphicsPathItem:
+    forward = (math.cos(heading), math.sin(heading))
+    normal = (-forward[1], forward[0])
+    corners = [
+        (centre[0] + forward[0] * along + normal[0] * across, centre[1] + forward[1] * along + normal[1] * across)
+        for along, across in ((0.48, 0.12), (0.48, -0.12), (-0.48, -0.12), (-0.48, 0.12))
+    ]
+    wheel = QGraphicsPathItem(_polygon_path(corners, scale))
+    wheel.setBrush(QBrush(QColor("#17191b")))
+    wheel.setPen(QPen(QColor("#e24a4a"), 0))
+    if tooltip:
+        wheel.setToolTip(tooltip)
+    return wheel
+
+
+def combination_items(
+    geometry: CombinationGeometry,
+    poses: list[tuple[Point, float]],
+    wheel_angles: tuple[float, float],
+    scale: float,
+    *,
+    direction: float = 1.0,
+    ghost: bool = False,
+    outline: str | None = None,
+    tooltip: str = "",
+    z: float = 62,
+) -> list[tuple[QGraphicsItem, str]]:
+    """Bodies, travel arrows, wheels and couplings for one pose of a combination.
+
+    ``poses`` gives each unit's reference point (m) and heading; ``wheel_angles``
+    the lead steer axle's left and right road-wheel angles. Each item comes with
+    its display kind: "vehicle" or "wheel".
+    """
+    items: list[tuple[QGraphicsItem, str]] = []
+    body_alpha = 90 if ghost else 165
+    for unit_index, ((reference, heading), unit) in enumerate(zip(poses, geometry.units)):
+        body = QGraphicsPathItem(body_path(
+            reference, heading, unit.front_extent_m, unit.rear_extent_m, unit.width_m, scale,
+            rounded_front=unit_index == 0,
+        ))
+        body.setBrush(QBrush(QColor(20, 22, 24, body_alpha)))
+        pen_color = QColor(outline or UNIT_COLORS[unit_index % len(UNIT_COLORS)])
+        pen_color.setAlpha(170 if ghost else 255)
+        pen = QPen(pen_color)
+        pen.setCosmetic(True)
+        pen.setWidthF(2.0)
+        if ghost:
+            pen.setStyle(Qt.PenStyle.DashLine)
+        body.setPen(pen)
+        body.setZValue(z)
+        body.setToolTip(f"{tooltip} · {unit.name}" if tooltip else unit.name)
+        items.append((body, "vehicle"))
+        arrow = QGraphicsPathItem(travel_arrow_path(
+            reference, heading, unit.front_extent_m, unit.rear_extent_m, unit.width_m, scale, direction,
+        ))
+        arrow_color = QColor(FORWARD_ARROW_COLOR if direction >= 0 else REVERSE_ARROW_COLOR)
+        arrow_color.setAlpha(120 if ghost else 215)
+        arrow.setBrush(QBrush(arrow_color))
+        arrow.setPen(QPen(Qt.PenStyle.NoPen))
+        arrow.setZValue(z + 1)
+        arrow.setToolTip("Travelling forward" if direction >= 0 else "Reversing")
+        items.append((arrow, "vehicle"))
+        forward = (math.cos(heading), math.sin(heading))
+        normal = (-forward[1], forward[0])
+        for axle_offset in unit.axle_offsets_m:
+            is_steer = unit_index == 0 and math.isclose(axle_offset, geometry.steer_axle_m, abs_tol=1e-6)
+            for side, angle in zip((1, -1), wheel_angles if is_steer else (0.0, 0.0)):
+                centre = (reference[0] + forward[0] * axle_offset + normal[0] * side * unit.track_m / 2,
+                          reference[1] + forward[1] * axle_offset + normal[1] * side * unit.track_m / 2)
+                wheel = _wheel_item(centre, heading + math.radians(angle), scale,
+                                    f"{unit.name} wheel" + (f" · {angle:.1f}° steer" if is_steer else ""))
+                wheel.setZValue(z + 2)
+                items.append((wheel, "wheel"))
+    for index in range(1, len(poses)):
+        (towing_ref, towing_heading), (trailer_ref, trailer_heading) = poses[index - 1], poses[index]
+        p1 = (towing_ref[0] - math.cos(towing_heading) * geometry.units[index - 1].rear_hitch_m,
+              towing_ref[1] - math.sin(towing_heading) * geometry.units[index - 1].rear_hitch_m)
+        p2 = (trailer_ref[0] + math.cos(trailer_heading) * geometry.units[index].front_hitch_m,
+              trailer_ref[1] + math.sin(trailer_heading) * geometry.units[index].front_hitch_m)
+        coupling = QPainterPath()
+        coupling.moveTo(_to_scene(p1, scale))
+        coupling.lineTo(_to_scene(p2, scale))
+        pen = QPen(QColor("#f2f4f5"))
+        pen.setCosmetic(True)
+        pen.setWidthF(1.5)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        item = QGraphicsPathItem(coupling)
+        item.setPen(pen)
+        item.setZValue(z + 1)
+        items.append((item, "vehicle"))
+    return items
+
+
+def motion_direction(units_reference: Sequence[Point], headings: Sequence[float], index: int) -> float:
+    """+1 when the lead unit moves forward at pose ``index``, -1 when it reverses."""
+    count = len(units_reference)
+    for step in (1, -1):
+        cursor = index
+        while 0 <= cursor + step < count:
+            a, b = units_reference[cursor], units_reference[cursor + step]
+            dx, dy = (b[0] - a[0]) * step, (b[1] - a[1]) * step
+            if math.hypot(dx, dy) > 1e-9:
+                heading = headings[cursor]
+                return 1.0 if dx * math.cos(heading) + dy * math.sin(heading) >= 0 else -1.0
+            cursor += step
+    return 1.0
+
+
 def static_vehicle_items(
     geometry: CombinationGeometry | None,
     point: Point,
@@ -73,6 +249,8 @@ def static_vehicle_items(
     rigid_size: tuple[float, float] = (5.2, 1.9),
     ghost: bool = False,
     label: str = "",
+    direction: float = 1.0,
+    outline: str | None = None,
 ) -> list[QGraphicsItem]:
     """Graphics items for a stationary vehicle drawn like the route's start pose.
 
@@ -81,104 +259,37 @@ def static_vehicle_items(
     """
     scale = units_per_metre
     heading = math.radians(heading_deg)
-    items: list[QGraphicsItem] = []
-    body_alpha = 90 if ghost else 165
-    pen_alpha = 170 if ghost else 255
     origin = (point[0] / scale, point[1] / scale)
-
-    def body_item(corners: list[Point], color: str, tooltip: str) -> None:
-        item = QGraphicsPathItem(_polygon_path(corners, scale))
-        item.setBrush(QBrush(QColor(20, 22, 24, body_alpha)))
-        pen_color = QColor(color)
-        pen_color.setAlpha(pen_alpha)
+    if geometry is None:
+        length, width = rigid_size
+        items: list[QGraphicsItem] = []
+        body = QGraphicsPathItem(body_path(origin, heading, length / 2, length / 2, width, scale,
+                                           rounded_front=True))
+        body.setBrush(QBrush(QColor(20, 22, 24, 90 if ghost else 165)))
+        pen_color = QColor(outline or UNIT_COLORS[0])
         pen = QPen(pen_color)
         pen.setCosmetic(True)
         pen.setWidthF(2.0)
         if ghost:
             pen.setStyle(Qt.PenStyle.DashLine)
-        item.setPen(pen)
-        item.setZValue(66)
-        item.setToolTip(tooltip)
-        items.append(item)
-
-    if geometry is None:
-        length, width = rigid_size
-        forward = (math.cos(heading), math.sin(heading))
-        normal = (-forward[1], forward[0])
-        corners = [
-            (origin[0] + forward[0] * along + normal[0] * across,
-             origin[1] + forward[1] * along + normal[1] * across)
-            for along, across in ((length / 2, width / 2), (length / 2, -width / 2),
-                                  (-length / 2, -width / 2), (-length / 2, width / 2))
-        ]
-        body_item(corners, UNIT_COLORS[0], label or "Placed vehicle")
-        # Small chevron so the facing direction reads at any zoom.
-        tip = (origin[0] + forward[0] * length * 0.42, origin[1] + forward[1] * length * 0.42)
-        back = (origin[0] + forward[0] * length * 0.18, origin[1] + forward[1] * length * 0.18)
-        chevron = QPainterPath()
-        chevron.moveTo((back[0] + normal[0] * width * 0.3) * scale, -(back[1] + normal[1] * width * 0.3) * scale)
-        chevron.lineTo(tip[0] * scale, -tip[1] * scale)
-        chevron.lineTo((back[0] - normal[0] * width * 0.3) * scale, -(back[1] - normal[1] * width * 0.3) * scale)
-        arrow = QGraphicsPathItem(chevron)
-        pen = QPen(QColor(START_WAYPOINT_COLOR))
-        pen.setCosmetic(True)
-        pen.setWidthF(2.0)
-        arrow.setPen(pen)
+        body.setPen(pen)
+        body.setZValue(66)
+        body.setToolTip(label or "Placed vehicle")
+        items.append(body)
+        arrow = QGraphicsPathItem(travel_arrow_path(origin, heading, length / 2, length / 2, width,
+                                                    scale, direction))
+        arrow_color = QColor(FORWARD_ARROW_COLOR if direction >= 0 else REVERSE_ARROW_COLOR)
+        arrow_color.setAlpha(120 if ghost else 215)
+        arrow.setBrush(QBrush(arrow_color))
+        arrow.setPen(QPen(Qt.PenStyle.NoPen))
         arrow.setZValue(67)
         items.append(arrow)
-    else:
-        poses = static_combination_poses(geometry, origin, heading)
-        steer_pair = front_wheel_angles(geometry, steer_deg)
-        for unit_index, ((reference, unit_heading), unit) in enumerate(zip(poses, geometry.units)):
-            forward = (math.cos(unit_heading), math.sin(unit_heading))
-            normal = (-forward[1], forward[0])
-
-            def world(along: float, across: float) -> Point:
-                return (reference[0] + forward[0] * along + normal[0] * across,
-                        reference[1] + forward[1] * along + normal[1] * across)
-
-            body_item(
-                [world(unit.front_extent_m, unit.width_m / 2), world(unit.front_extent_m, -unit.width_m / 2),
-                 world(-unit.rear_extent_m, -unit.width_m / 2), world(-unit.rear_extent_m, unit.width_m / 2)],
-                UNIT_COLORS[unit_index % len(UNIT_COLORS)],
-                label or unit.name,
-            )
-            for axle_offset in unit.axle_offsets_m:
-                is_steer = unit_index == 0 and math.isclose(axle_offset, geometry.steer_axle_m, abs_tol=1e-6)
-                for side, angle in zip((1, -1), steer_pair if is_steer else (0.0, 0.0)):
-                    wheel_heading = unit_heading + math.radians(angle)
-                    wf = (math.cos(wheel_heading), math.sin(wheel_heading))
-                    wn = (-wf[1], wf[0])
-                    centre = world(axle_offset, side * unit.track_m / 2)
-                    corners = [
-                        (centre[0] + wf[0] * along + wn[0] * across, centre[1] + wf[1] * along + wn[1] * across)
-                        for along, across in ((0.48, 0.12), (0.48, -0.12), (-0.48, -0.12), (-0.48, 0.12))
-                    ]
-                    wheel = QGraphicsPathItem(_polygon_path(corners, scale))
-                    wheel.setBrush(QBrush(QColor("#17191b")))
-                    wheel.setPen(QPen(QColor("#e24a4a"), 0))
-                    wheel.setZValue(68)
-                    if is_steer:
-                        wheel.setToolTip(f"{angle:.1f}° steer")
-                    items.append(wheel)
-        for index in range(1, len(poses)):
-            (towing_ref, towing_heading), (trailer_ref, trailer_heading) = poses[index - 1], poses[index]
-            p1 = (towing_ref[0] - math.cos(towing_heading) * geometry.units[index - 1].rear_hitch_m,
-                  towing_ref[1] - math.sin(towing_heading) * geometry.units[index - 1].rear_hitch_m)
-            p2 = (trailer_ref[0] + math.cos(trailer_heading) * geometry.units[index].front_hitch_m,
-                  trailer_ref[1] + math.sin(trailer_heading) * geometry.units[index].front_hitch_m)
-            coupling = QPainterPath()
-            coupling.moveTo(p1[0] * scale, -p1[1] * scale)
-            coupling.lineTo(p2[0] * scale, -p2[1] * scale)
-            pen = QPen(QColor("#f2f4f5"))
-            pen.setCosmetic(True)
-            pen.setWidthF(1.5)
-            pen.setStyle(Qt.PenStyle.DashLine)
-            item = QGraphicsPathItem(coupling)
-            item.setPen(pen)
-            item.setZValue(67)
-            items.append(item)
-    return items
+        return items
+    poses = static_combination_poses(geometry, origin, heading)
+    return [item for item, _kind in combination_items(
+        geometry, poses, front_wheel_angles(geometry, steer_deg), scale,
+        direction=direction, ghost=ghost, outline=outline, tooltip=label, z=66,
+    )]
 
 
 def vehicle_reach(geometry: CombinationGeometry | None, rigid_size: tuple[float, float]) -> float:
@@ -279,17 +390,17 @@ class ProtractorItem(QGraphicsItem):
 
     def paint(self, painter: QPainter, _option: object, _widget: object = None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        ring_pen = QPen(QColor(158, 170, 166, 150))
+        ring_pen = QPen(theme.tone(QColor(158, 170, 166, 150)))
         ring_pen.setCosmetic(True)
         ring_pen.setWidthF(1.0)
         painter.setPen(ring_pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(QPointF(0, 0), self.radius, self.radius)
 
-        thin = QPen(QColor(158, 170, 166, 140))
+        thin = QPen(theme.tone(QColor(158, 170, 166, 140)))
         thin.setCosmetic(True)
         thin.setWidthF(0.8)
-        bold = QPen(QColor(START_WAYPOINT_COLOR))
+        bold = QPen(theme.tone(START_WAYPOINT_COLOR))
         bold.setCosmetic(True)
         bold.setWidthF(2.4)
         for degree in range(360):
@@ -309,7 +420,7 @@ class ProtractorItem(QGraphicsItem):
             painter.drawLine(QPointF(cos_a * inner, sin_a * inner), QPointF(cos_a * self.radius, sin_a * self.radius))
 
         # Bold forward arc on the ring itself and a heading pointer.
-        arc_pen = QPen(QColor(START_WAYPOINT_COLOR))
+        arc_pen = QPen(theme.tone(START_WAYPOINT_COLOR))
         arc_pen.setCosmetic(True)
         arc_pen.setWidthF(4.0)
         arc_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
@@ -317,7 +428,7 @@ class ProtractorItem(QGraphicsItem):
         rect = QRectF(-self.radius, -self.radius, 2 * self.radius, 2 * self.radius)
         start = (self.heading_deg - self.FORWARD_HALF_ARC) * 16
         painter.drawArc(rect, int(round(start)), int(round(2 * self.FORWARD_HALF_ARC * 16)))
-        pointer = QPen(QColor(START_WAYPOINT_COLOR))
+        pointer = QPen(theme.tone(START_WAYPOINT_COLOR))
         pointer.setCosmetic(True)
         pointer.setWidthF(1.4)
         pointer.setStyle(Qt.PenStyle.DashLine)
@@ -574,7 +685,7 @@ class SteeringControlsPanel(QWidget):
                  "stop": STOP_WAYPOINT_COLOR}.get(state.role, "#e5e8eb")
         name = {"start": "Start", "end": "End", "stop": "Full stop"}.get(state.role, "Waypoint")
         self.title.setText(f"Waypoint {state.index + 1} of {state.count} · {name}")
-        self.title.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {color};")
+        theme.set_css(self.title, f"font-weight: 600; font-size: 13px; color: {color};")
         stopped = state.role != "through"
         locked = state.role in ("start", "end")
         self.full_stop_button.setChecked(stopped)
@@ -669,3 +780,131 @@ class CollapsibleSection(QWidget):
         header_height = self.header.sizeHint().height()
         self.setMaximumHeight(16_777_215 if expanded else header_height)
         self.toggled.emit(expanded)
+
+
+SNAPSHOT_COLOR = "#70b7d3"
+
+
+class _FrameHandle(QGraphicsRectItem):
+    """Screen-sized grip on a snapshot frame's corner or edge."""
+
+    CURSORS = {
+        "tl": Qt.CursorShape.SizeFDiagCursor, "br": Qt.CursorShape.SizeFDiagCursor,
+        "tr": Qt.CursorShape.SizeBDiagCursor, "bl": Qt.CursorShape.SizeBDiagCursor,
+        "t": Qt.CursorShape.SizeVerCursor, "b": Qt.CursorShape.SizeVerCursor,
+        "l": Qt.CursorShape.SizeHorCursor, "r": Qt.CursorShape.SizeHorCursor,
+    }
+
+    def __init__(self, role: str, frame: "SnapshotFrameItem") -> None:
+        super().__init__(-5, -5, 10, 10)
+        self.role = role
+        self.frame = frame
+        self.setBrush(QColor(SNAPSHOT_COLOR))
+        pen = QPen(QColor("#f2f4f5"))
+        pen.setCosmetic(True)
+        self.setPen(pen)
+        self.setZValue(131)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        self.setCursor(self.CURSORS[role])
+        self.setToolTip("Drag to resize the snapshot frame")
+        self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
+
+    def mousePressEvent(self, event: object) -> None:
+        event.accept()
+
+    def mouseMoveEvent(self, event: object) -> None:
+        self.frame.drag_handle(self.role, event.scenePos())
+        event.accept()
+
+    def mouseReleaseEvent(self, event: object) -> None:
+        self.frame.finished()
+        event.accept()
+
+
+class SnapshotFrameItem(QGraphicsRectItem):
+    """Movable, resizable frame marking the area to export as a snapshot.
+
+    Coordinates passed in and out are drawing units with y up; the item works
+    in scene coordinates, where y points down.
+    """
+
+    MIN_SIZE = 1e-3
+
+    def __init__(self, rect: tuple[float, float, float, float],
+                 changed: Callable[[tuple[float, float, float, float], bool], None]) -> None:
+        super().__init__()
+        self.changed = changed
+        pen = QPen(QColor(SNAPSHOT_COLOR))
+        pen.setCosmetic(True)
+        pen.setWidthF(2.0)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        self.setPen(pen)
+        fill = QColor(SNAPSHOT_COLOR)
+        fill.setAlpha(18)
+        self.setBrush(fill)
+        self.setZValue(130)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable)
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.setToolTip("Snapshot frame · drag to move, drag a handle to resize")
+        self.handles = {role: _FrameHandle(role, self) for role in _FrameHandle.CURSORS}
+        for handle in self.handles.values():
+            handle.setParentItem(self)
+        self.label = QGraphicsSimpleTextItem("", self)
+        self.label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        self.label.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        self.label.setBrush(QColor(SNAPSHOT_COLOR))
+        self.set_drawing_rect(rect)
+
+    def set_drawing_rect(self, rect: tuple[float, float, float, float]) -> None:
+        x0, y0, x1, y1 = rect
+        self.setPos(0, 0)
+        self.setRect(QRectF(min(x0, x1), -max(y0, y1), abs(x1 - x0), abs(y1 - y0)))
+        self._layout()
+
+    def drawing_rect(self) -> tuple[float, float, float, float]:
+        scene = self.mapRectToScene(self.rect())
+        return (scene.left(), -scene.bottom(), scene.right(), -scene.top())
+
+    def _layout(self) -> None:
+        r = self.rect()
+        points = {
+            "tl": r.topLeft(), "t": QPointF(r.center().x(), r.top()), "tr": r.topRight(),
+            "r": QPointF(r.right(), r.center().y()), "br": r.bottomRight(),
+            "b": QPointF(r.center().x(), r.bottom()), "bl": r.bottomLeft(),
+            "l": QPointF(r.left(), r.center().y()),
+        }
+        for role, point in points.items():
+            self.handles[role].setPos(point)
+        x0, y0, x1, y1 = self.drawing_rect()
+        self.label.setText(f"Snapshot · {abs(x1 - x0):.2f} × {abs(y1 - y0):.2f}")
+        self.label.setPos(r.topLeft())
+        self.label.setTransform(QTransform.fromTranslate(0, -self.label.boundingRect().height() - 4))
+
+    def drag_handle(self, role: str, scene_pos: QPointF) -> None:
+        local = self.mapFromScene(scene_pos)
+        r = QRectF(self.rect())
+        if "l" in role:
+            r.setLeft(min(local.x(), r.right() - self.MIN_SIZE))
+        if "r" in role:
+            r.setRight(max(local.x(), r.left() + self.MIN_SIZE))
+        if "t" in role:
+            r.setTop(min(local.y(), r.bottom() - self.MIN_SIZE))
+        if "b" in role:
+            r.setBottom(max(local.y(), r.top() + self.MIN_SIZE))
+        self.setRect(r)
+        self._layout()
+        self.changed(self.drawing_rect(), True)
+
+    def mouseMoveEvent(self, event: object) -> None:
+        super().mouseMoveEvent(event)
+        self._layout()
+        self.changed(self.drawing_rect(), True)
+
+    def mouseReleaseEvent(self, event: object) -> None:
+        super().mouseReleaseEvent(event)
+        self.finished()
+
+    def finished(self) -> None:
+        # Keep the geometry in the rectangle itself, at zero offset.
+        self.set_drawing_rect(self.drawing_rect())
+        self.changed(self.drawing_rect(), False)

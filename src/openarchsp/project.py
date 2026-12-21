@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from openarchsp.parking import EnvelopeTemplate, ParkingLot
 from openarchsp.vehicle_kinematics import (
     CombinationGeometry, SimulationResult, lead_in_route, simulate_route
 )
@@ -147,6 +148,10 @@ class Project:
     geometries: dict[str, CombinationGeometry]
     display: dict[str, bool]
     clearance_layers: list[str] = field(default_factory=list)
+    # Area to export as a snapshot: (x0, y0, x1, y1) in drawing units, or None.
+    snapshot_frame: tuple[float, float, float, float] | None = None
+    parking_lots: list = field(default_factory=list)
+    envelope_templates: list = field(default_factory=list)
 
 
 def save_project(target: Path, background: Path, project: Project) -> None:
@@ -164,6 +169,12 @@ def save_project(target: Path, background: Path, project: Project) -> None:
                     vehicles=[project.vehicles[key].to_dict() for key in sorted(used)],
                     geometries={k: v.to_dict() for k, v in project.geometries.items() if k in used},
                     display=project.display, clearance_layers=project.clearance_layers)
+    if project.snapshot_frame is not None:
+        manifest["snapshot_frame"] = [float(v) for v in project.snapshot_frame]
+    if project.parking_lots:
+        manifest["parking_lots"] = [lot.to_dict() for lot in project.parking_lots]
+    if project.envelope_templates:
+        manifest["envelope_templates"] = [t.to_dict() for t in project.envelope_templates]
     # Replace only after both members have been written successfully.
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
         temporary = Path(temp.name)
@@ -252,4 +263,22 @@ def load_project(source: Path, background: Path) -> Project:
     clearance_layers = data.get("clearance_layers", [])
     if not isinstance(clearance_layers, list) or not all(isinstance(x, str) for x in clearance_layers):
         raise ValueError("Invalid clearance layer selection.")
-    return Project(paths, data["active_id"], units, vehicles, geometries, display, clearance_layers)
+    snapshot_frame = data.get("snapshot_frame")
+    if snapshot_frame is not None:
+        if (not isinstance(snapshot_frame, list) or len(snapshot_frame) != 4
+                or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in snapshot_frame)):
+            raise ValueError("Invalid snapshot frame.")
+        snapshot_frame = tuple(float(v) for v in snapshot_frame)
+    raw_lots = data.get("parking_lots", [])
+    if not isinstance(raw_lots, list):
+        raise ValueError("Invalid parking lots.")
+    try:
+        parking_lots = [ParkingLot.from_dict(lot) for lot in raw_lots]
+        raw_templates = data.get("envelope_templates", [])
+        if not isinstance(raw_templates, list):
+            raise ValueError("Invalid design envelopes.")
+        envelope_templates = [EnvelopeTemplate.from_dict(t) for t in raw_templates]
+    except (KeyError, TypeError) as error:
+        raise ValueError("Invalid parking lot.") from error
+    return Project(paths, data["active_id"], units, vehicles, geometries, display, clearance_layers,
+                   snapshot_frame, parking_lots, envelope_templates)

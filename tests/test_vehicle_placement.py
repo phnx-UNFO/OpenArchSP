@@ -148,28 +148,34 @@ class PlacementEditorTests(unittest.TestCase):
         names = [w.ribbon.tabText(i) for i in range(w.ribbon.count())]
         self.assertEqual(names, ["Configuration", "Path", "Parking", "Visualisation", "Export"])
         self.assertEqual(w.editor_toolbars, [w.editor_toolbars[0]])
-        tabs = {name: page.actions() for name, page in w.ribbon_tabs.items()}
+        tabs = {name: w.ribbon_actions(name) for name in w.ribbon_tabs}
         self.assertIn(w.open_action, tabs["Configuration"])
         self.assertIn(w.project_action, tabs["Configuration"])
         self.assertIn(w.draw_action, tabs["Path"])
+        self.assertIn(w.copy_path_action, tabs["Path"])
         self.assertIn(w.calculate_action, tabs["Path"])
         self.assertIn(w.steering_dock.toggleViewAction(), tabs["Path"])
         self.assertIn(w.fit_action, tabs["Visualisation"])
+        for action in (w.play_action, w.pause_action, w.stop_action):
+            self.assertIn(action, tabs["Visualisation"])
         self.assertIn(w.export_action, tabs["Export"])
         self.assertIn(w.report_action, tabs["Export"])
-        # The vehicle section comes before the path tools.
-        page = w.ribbon_tabs["Path"]
-        actions = page.actions()
-        combo_action = next(a for a in actions if page.widgetForAction(a) is w.ribbon_vehicle_combo)
-        path_action = next(a for a in actions if page.widgetForAction(a) is w.path_combo)
-        self.assertLess(actions.index(combo_action), actions.index(w.place_vehicle_action))
-        self.assertLess(actions.index(w.place_vehicle_action), actions.index(path_action))
+        self.assertIn(w.snapshot_action, tabs["Export"])
+        # Every group carries a section name; the vehicle section comes first on Path.
+        groups = {name: [title for title, _tools in groups] for name, groups in w.ribbon_groups.items()}
+        self.assertEqual(groups["Path"], ["Vehicle", "Paths", "Waypoints", "Steering", "Analysis"])
+        self.assertIn("Playback", groups["Visualisation"])
+        self.assertIn("Snapshot", groups["Export"])
+        vehicle_tools = dict(w.ribbon_groups["Path"])["Vehicle"]
+        vehicle_actions = vehicle_tools.actions()
+        combo_action = next(a for a in vehicle_actions if vehicle_tools.widgetForAction(a) is w.ribbon_vehicle_combo)
+        self.assertLess(vehicle_actions.index(combo_action), vehicle_actions.index(w.place_vehicle_action))
         w.vehicle_combo.setCurrentIndex(2)
         self.assertEqual(w.ribbon_vehicle_combo.currentIndex(), 2)
 
     def test_visualisation_toggles_follow_the_display_panel(self):
         w = self.window
-        envelope = next(a for a in w.ribbon_tabs["Visualisation"].actions() if a.iconText() == "Envelope")
+        envelope = next(a for a in w.ribbon_actions("Visualisation") if a.iconText() == "Envelope")
         envelope.setChecked(False)
         self.assertFalse(w.outside_visible.isChecked())
         w.outside_visible.setChecked(True)
@@ -352,6 +358,158 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertEqual(w.active_path.start_steer_deg, 9.5)
         self.assertEqual(w.active_path.end_steer_deg, -12.0)
         self.assertEqual(w.active_path.full_stops, {1: 7.0})
+
+    def settle(self):
+        """Run previews until the detailed calculation has a result."""
+        import time
+        w = self.window
+        deadline = time.time() + 30
+        requested = False
+        while time.time() < deadline:
+            self.app.processEvents()
+            w.preview_pool.waitForDone(50)
+            self.app.processEvents()
+            if w._preview_running or w.preview_timer.isActive():
+                continue
+            if w.simulation_result is not None and not w._preview_fast and requested:
+                return
+            w.calculate_envelope(show_errors=False)
+            requested = True
+        self.fail("calculation did not finish")
+
+    def drive(self):
+        w = self.window
+        self.place(point=(0.0, 0.0), toward=(10.0, 0.0))
+        for point in ((15, 0), (25, 6), (30, 15)):
+            w.add_route_point(*point)
+        w.finish_route()
+        self.settle()
+
+    def test_selected_waypoint_shows_the_vehicle_there(self):
+        w = self.window
+        self.drive()
+        self.assertIsNotNone(w.simulation_result)
+        w._set_waypoint_focus(None)
+        self.assertEqual(w.waypoint_pose_items, [])
+        w._set_waypoint_focus(2)
+        self.assertTrue(w.waypoint_pose_items)
+        indices = w._waypoint_pose_indices()
+        self.assertEqual(indices[0], 0)
+        self.assertEqual(indices[-1], len(w.simulation_result.steer_axle_path) - 1)
+        self.assertEqual(indices, sorted(indices))
+
+    def test_playback_plays_pauses_and_stops(self):
+        w = self.window
+        self.drive()
+        frames = w._playback_timeline()
+        self.assertGreater(len(frames), 2)
+        w.play_action.trigger()
+        w._advance_playback()
+        w._advance_playback()
+        w.pause_action.trigger()
+        paused = w._playback_position
+        self.assertGreater(paused, 0)
+        self.assertEqual(w._playback_position, paused)
+        w.stop_action.trigger()
+        self.assertEqual(w._playback_position, 0)
+
+    def test_playback_holds_and_turns_wheels_at_a_full_stop(self):
+        w = self.window
+        self.drive()
+        w._set_waypoint_focus(2)
+        w.steering_panel.full_stop_button.click()
+        w._waypoint_steering_changed(-15.0, False)
+        self.settle()
+        frames = w._playback_timeline()
+        held = [f for f in frames if f[1] is not None]
+        self.assertTrue(held, "a full stop adds frames that turn the wheels in place")
+
+    def test_copy_path_duplicates_the_active_path(self):
+        w = self.window
+        self.drive()
+        original = w.active_path
+        w.copy_path_action.trigger()
+        self.assertEqual(len(w.swept_paths), 2)
+        copy = w.active_path
+        self.assertNotEqual(copy.id, original.id)
+        self.assertEqual(copy.points, original.points)
+        w.undo_action.trigger()
+        self.assertEqual(len(w.swept_paths), 1)
+
+    def test_snapshot_frame_is_saved_and_undone(self):
+        w = self.window
+        self.place()
+        w.snapshot_action.trigger()
+        self.assertIsNotNone(w.snapshot_item)
+        frame = w.snapshot_frame
+        w._snapshot_changed((1.0, 2.0, 11.0, 9.0), False)
+        w.undo_action.trigger()
+        self.assertEqual(w.snapshot_frame, frame)
+        w.redo_action.trigger()
+        project = self.folder / "snap.oasp"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
+            self.assertTrue(w.save_editable_project())
+        w.load_drawing(str(project))
+        self.assertEqual(w.snapshot_frame, (1.0, 2.0, 11.0, 9.0))
+        self.assertTrue(w.snapshot_action.isChecked())
+
+    def test_parking_lot_layouts_save_and_undo(self):
+        from openarchsp.parking import ANGLED, PARALLEL, lot_geometry
+        w = self.window
+        for layout, angle, expected in ((None, None, 8), (ANGLED, 45.0, 5), (PARALLEL, None, 3)):
+            if layout:
+                w.parking_layout_combo.setCurrentIndex(w.parking_layout_combo.findData(layout))
+            if angle:
+                w.parking_angle_spin.setValue(angle)
+            w.parking_lot_action.trigger()
+            y = 10.0 * len(w.parking_lots)
+            w._parking_clicked(0.0, y)
+            w._parking_moved(20.0, y)
+            w._parking_clicked(20.0, y)
+            self.assertEqual(len(lot_geometry(w.parking_lots[-1], w.units_spin.value()).bays), expected)
+        self.assertEqual(len(w.parking_lots), 3)
+        w.lot_envelopes_action.setChecked(True)
+        self.assertTrue(w.parking_items)
+        w.undo_action.trigger()
+        self.assertEqual(len(w.parking_lots), 2)
+        project = self.folder / "parking.oasp"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
+            self.assertTrue(w.save_editable_project())
+        w.load_drawing(str(project))
+        self.assertEqual([lot.layout for lot in w.parking_lots], ["90", ANGLED])
+
+    def test_design_envelope_is_placed_with_a_protractor(self):
+        from openarchsp.placement import ProtractorItem
+        w = self.window
+        w.design_envelope_action.trigger()
+        self.assertEqual(w._envelope_stage, "position")
+        w._parking_moved(10.0, 10.0)
+        w._parking_clicked(10.0, 10.0)
+        self.assertEqual(w._envelope_stage, "heading")
+        w._parking_moved(10.0, 20.0)
+        self.assertTrue(any(isinstance(item, ProtractorItem) for item in w.parking_items))
+        w._parking_clicked(10.0, 20.0)
+        self.assertEqual(len(w.envelope_templates), 1)
+        self.assertAlmostEqual(w.envelope_templates[0].heading_deg, 90.0)
+        self.assertFalse(w.view.parking_mode)
+        project = self.folder / "envelope.oasp"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
+            self.assertTrue(w.save_editable_project())
+        w.undo_action.trigger()
+        self.assertEqual(w.envelope_templates, [])
+        w.load_drawing(str(project))
+        self.assertEqual(w.envelope_templates[0].centre, (10.0, 10.0))
+
+    def test_light_mode_recolours_the_interface_and_drawing(self):
+        from openarchsp import theme
+        w = self.window
+        self.place()
+        w.theme_actions[theme.LIGHT].trigger()
+        self.assertTrue(theme.is_light())
+        self.assertNotIn("#1b1d20", w.styleSheet())
+        self.assertGreater(w.view.backgroundBrush().color().lightness(), 200)
+        w.theme_actions[theme.DARK].trigger()
+        self.assertEqual(w.view.backgroundBrush().color().name(), "#1b1d20")
 
 
 if __name__ == "__main__":

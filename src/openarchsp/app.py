@@ -23,6 +23,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QBrush,
     QColor,
     QDesktopServices,
@@ -47,6 +48,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGraphicsEllipseItem,
     QGraphicsItem,
     QGraphicsPathItem,
@@ -83,6 +85,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
 )
 
+from openarchsp import theme
+from openarchsp.parking import (
+    ANGLED, LAYOUTS, NINETY, PARALLEL, DesignEnvelope, EnvelopeTemplate, ParkingLot, default_aisle_m,
+    default_bay, lot_geometry, template_geometry,
+)
 from openarchsp.start_screen import StartScreen
 from openarchsp.analysis import check_envelope_clearance, modelspace_layers
 from openarchsp.history import EditCommand, EditorState, PathState, undoable
@@ -93,11 +100,15 @@ from openarchsp.project import (
 )
 from openarchsp.placement import (
     END_WAYPOINT_COLOR,
+    SELECTED_POSE_COLOR,
     START_WAYPOINT_COLOR,
     CollapsibleSection,
     STOP_WAYPOINT_COLOR,
     ProtractorItem,
+    SnapshotFrameItem,
     SteeringControlsPanel,
+    combination_items,
+    motion_direction,
     WaypointSteering,
     static_vehicle_items,
     vehicle_reach,
@@ -126,7 +137,8 @@ def action_icon(name: str) -> QIcon:
     # Importing QtSvg makes PyInstaller include the SVG image plugin used by QIcon.
     if not QSvgRenderer(str(icon_file)).isValid():
         return QIcon()
-    return QIcon(str(icon_file))
+    # Drawn in the colours of the current dark or light mode.
+    return theme.themed_icon(icon_file)
 
 
 def command_button(label, icon, parent=None):
@@ -136,6 +148,114 @@ def command_button(label, icon, parent=None):
     button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
     button.setAccessibleName(label)
     return button
+
+
+class ParkingLotDialog(QDialog):
+    """Layout and dimensions of one parking lot, with its design envelope."""
+
+    def __init__(self, parent, lot: ParkingLot) -> None:
+        super().__init__(parent)
+        template = isinstance(lot, EnvelopeTemplate)
+        self.setWindowTitle("Design envelope" if template else "Parking lot")
+        self.lot = lot
+        if template:
+            # A placed envelope has a bay size and envelope but no row or aisle.
+            lot = ParkingLot("", (0, 0), (1, 0), NINETY, 90.0, lot.bay_width_m, lot.bay_length_m,
+                             5.8, 1, lot.envelope)
+        form = QFormLayout(self)
+
+        def metres(value, low=0.0, high=50.0):
+            spin = QDoubleSpinBox()
+            spin.setRange(low, high)
+            spin.setDecimals(2)
+            spin.setSingleStep(0.05)
+            spin.setSuffix(" m")
+            spin.setValue(value)
+            return spin
+
+        self.layout_combo = QComboBox()
+        for key, text in LAYOUTS.items():
+            self.layout_combo.addItem(text, key)
+        self.layout_combo.setCurrentIndex(list(LAYOUTS).index(lot.layout))
+        self.angle = QDoubleSpinBox()
+        self.angle.setRange(30.0, 75.0)
+        self.angle.setDecimals(0)
+        self.angle.setSuffix("°")
+        self.angle.setValue(lot.angle_deg if lot.layout == ANGLED else 45.0)
+        self.width = metres(lot.bay_width_m, 1.5, 6.0)
+        self.length = metres(lot.bay_length_m, 3.0, 12.0)
+        self.aisle = metres(lot.aisle_m, 0.0, 20.0)
+        self.side = QComboBox()
+        self.side.addItems(["Left of the picked line", "Right of the picked line"])
+        self.side.setCurrentIndex(0 if lot.side > 0 else 1)
+        self.defaults = QPushButton("AS 2890.1 defaults")
+        self.defaults.setToolTip("Reset bay and aisle sizes to the B85 defaults for this layout")
+        self.defaults.clicked.connect(self._apply_defaults)
+        self.heading = QDoubleSpinBox()
+        self.heading.setRange(-360.0, 360.0)
+        self.heading.setDecimals(1)
+        self.heading.setSuffix("°")
+        if template:
+            self.heading.setValue(self.lot.heading_deg)
+            form.addRow("Facing", self.heading)
+        else:
+            form.addRow("Layout", self.layout_combo)
+            form.addRow("Bay angle", self.angle)
+        form.addRow("Bay width", self.width)
+        form.addRow("Bay length", self.length)
+        if not template:
+            form.addRow("Aisle width", self.aisle)
+            form.addRow("Bays on", self.side)
+            form.addRow("", self.defaults)
+        heading = QLabel("Design envelope · AS/NZS 2890.1 Fig 5.2")
+        heading.setStyleSheet("font-weight: 600; padding-top: 8px;")
+        form.addRow(heading)
+        env = lot.envelope
+        self.pocket_start = metres(env.pocket_start_m)
+        self.pocket_length = metres(env.pocket_length_m)
+        self.pocket_depth = metres(env.pocket_depth_m, 0.0, 2.0)
+        self.parallel_clearance = metres(env.parallel_clearance_m, 0.0, 2.0)
+        form.addRow("Column zone from closed end", self.pocket_start)
+        form.addRow("Column zone length", self.pocket_length)
+        form.addRow("Column zone depth into bay", self.pocket_depth)
+        form.addRow("Parallel bay clearance", self.parallel_clearance)
+        note = QLabel("Check the envelope dimensions against the standard for your user class.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #838c92;")
+        form.addRow(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self.layout_combo.currentIndexChanged.connect(self._layout_changed)
+        self._layout_changed()
+
+    def _layout_changed(self, *_args) -> None:
+        self.angle.setEnabled(self.layout_combo.currentData() == ANGLED)
+
+    def _apply_defaults(self) -> None:
+        layout = self.layout_combo.currentData()
+        width, length = default_bay(layout)
+        self.width.setValue(width)
+        self.length.setValue(length)
+        angle = 90.0 if layout == NINETY else 0.0 if layout == PARALLEL else self.angle.value()
+        self.aisle.setValue(default_aisle_m(layout, angle))
+
+    def result_lot(self):
+        envelope = DesignEnvelope(self.pocket_start.value(), self.pocket_length.value(),
+                                  self.pocket_depth.value(), self.parallel_clearance.value())
+        if isinstance(self.lot, EnvelopeTemplate):
+            return self.lot.copy(heading_deg=self.heading.value() % 360.0, bay_width_m=self.width.value(),
+                                 bay_length_m=self.length.value(), envelope=envelope)
+        layout = self.layout_combo.currentData()
+        angle = 90.0 if layout == NINETY else 0.0 if layout == PARALLEL else self.angle.value()
+        return self.lot.copy(
+            layout=layout, angle_deg=angle, bay_width_m=self.width.value(),
+            bay_length_m=self.length.value(), aisle_m=self.aisle.value(),
+            side=1 if self.side.currentIndex() == 0 else -1,
+            envelope=DesignEnvelope(self.pocket_start.value(), self.pocket_length.value(),
+                                    self.pocket_depth.value(), self.parallel_clearance.value()),
+        )
 
 
 class DrawingView(QGraphicsView):
@@ -148,12 +268,16 @@ class DrawingView(QGraphicsView):
     placementMoved = Signal(float, float)
     placementClicked = Signal(float, float)
     placementCancelled = Signal()
+    parkingClicked = Signal(float, float)
+    parkingMoved = Signal(float, float)
+    parkingCancelled = Signal()
     viewChanged = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self.drawing_mode = False
         self.position_mode = False
+        self.parking_mode = False
         self.insert_waypoint_mode = False
         # "" when idle, otherwise "position" then "heading" while placing a vehicle.
         self.placement_stage = ""
@@ -204,6 +328,14 @@ class DrawingView(QGraphicsView):
                 self.placementCancelled.emit()
             event.accept()
             return
+        if self.parking_mode:
+            if event.button() == Qt.MouseButton.LeftButton:
+                point = self.mapToScene(event.position().toPoint())
+                self.parkingClicked.emit(point.x(), -point.y())
+            elif event.button() == Qt.MouseButton.RightButton:
+                self.parkingCancelled.emit()
+            event.accept()
+            return
         if (self.drawing_mode and event.button() == Qt.MouseButton.LeftButton
                 and self._protractor_at(event)):
             # Rotating a placed vehicle takes priority over adding a waypoint.
@@ -250,6 +382,9 @@ class DrawingView(QGraphicsView):
         if self.drawing_mode and self._pan_position is None:
             point = self.mapToScene(event.position().toPoint())
             self.worldMoved.emit(point.x(), -point.y())
+        if self.parking_mode and self._pan_position is None:
+            point = self.mapToScene(event.position().toPoint())
+            self.parkingMoved.emit(point.x(), -point.y())
         if self._pan_position is not None:
             current = event.position().toPoint()
             delta = current - self._pan_position
@@ -271,6 +406,10 @@ class DrawingView(QGraphicsView):
     def keyPressEvent(self, event: object) -> None:
         if event.key() == Qt.Key.Key_Escape and self.placement_stage:
             self.placementCancelled.emit()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Escape and self.parking_mode:
+            self.parkingCancelled.emit()
             event.accept()
             return
         if event.key() == Qt.Key.Key_Delete:
@@ -789,6 +928,18 @@ class MainWindow(QMainWindow):
         self._history_depth = 0
         self._history_restoring = False
         self._history_current = None
+        self.snapshot_frame: tuple[float, float, float, float] | None = None
+        self.snapshot_item: SnapshotFrameItem | None = None
+        self.parking_lots: list[ParkingLot] = []
+        self.envelope_templates: list[EnvelopeTemplate] = []
+        # Which parking tool owns clicks: "lot" or "envelope"; envelope placing
+        # goes "position" then "heading", like placing the design vehicle.
+        self._parking_tool = ""
+        self._envelope_stage = ""
+        self._envelope_point: tuple[float, float] | None = None
+        self._envelope_heading = 90.0
+        self.parking_items: list[object] = []
+        self._parking_start: tuple[float, float] | None = None
         self.project_path: Path | None = None
         self._saved_state = None
         self.document = None
@@ -840,6 +991,9 @@ class MainWindow(QMainWindow):
         # Place-vehicle tool and start/end waypoint controls.
         self.placement_items: list[object] = []
         self.start_pose_items: list[object] = []
+        # The vehicle drawn at the selected waypoint.
+        self.waypoint_pose_items: list[object] = []
+        self._waypoint_pose_cache: tuple | None = None
         self.protractor_item: ProtractorItem | None = None
         self._placement_anchor: tuple[float, float] | None = None
         self._placement_heading = 0.0
@@ -867,12 +1021,23 @@ class MainWindow(QMainWindow):
         self.view.placementMoved.connect(self._placement_moved)
         self.view.placementClicked.connect(self._placement_clicked)
         self.view.placementCancelled.connect(self.cancel_vehicle_placement)
+        self.view.parkingClicked.connect(self._parking_clicked)
+        self.view.parkingMoved.connect(self._parking_moved)
+        self.view.parkingCancelled.connect(self.cancel_parking_lot)
         self.view.scene.selectionChanged.connect(self._waypoint_selection_changed)
+        self.view.scene.changed.connect(self._queue_scene_recolor)
 
         self._build_vehicle_panel()
         self._build_display_panel()
         self._build_steering_dock()
         self._build_actions()
+        self._scene_recolor_timer = QTimer(self)
+        self._scene_recolor_timer.setSingleShot(True)
+        self._scene_recolor_timer.setInterval(40)
+        self._scene_recolor_timer.timeout.connect(self._recolor_scene)
+        saved_theme = QSettings("OpenArch", "OpenArchSweptPaths").value("theme", theme.DARK)
+        self.apply_theme(saved_theme if saved_theme in (theme.DARK, theme.LIGHT) else theme.DARK,
+                         remember=False)
         self.vehicle_combo.currentIndexChanged.connect(self._vehicle_selected)
         self.length_spin.valueChanged.connect(self._vehicle_dimensions_changed)
         self.width_spin.valueChanged.connect(self._vehicle_dimensions_changed)
@@ -1035,6 +1200,34 @@ class MainWindow(QMainWindow):
         self._refresh_path_picker()
         self.path_combo.setCurrentIndex(self.path_combo.findData(path.id))
 
+    @undoable("Copy path")
+    def copy_swept_path(self) -> None:
+        """Duplicate the active path with its vehicle, waypoints, stops and settings."""
+        source = self.active_path
+        source.settings = self._settings()
+        colors = ("#f28583", "#70b7d3", "#d0a45b", "#a590cf", "#7fbd91", "#da7da8")
+        names = {path.name for path in self.swept_paths}
+        name = f"{source.name} copy"
+        suffix = 2
+        while name in names:
+            name = f"{source.name} copy {suffix}"
+            suffix += 1
+        path = SweptPathDocument(
+            uuid.uuid4().hex, name, source.vehicle_id,
+            colors[len(self.swept_paths) % len(colors)], list(source.points),
+            reverse_segments=list(source.reverse_segments),
+            vehicle_stations=list(source.vehicle_stations),
+            settings=source.settings,
+            start_heading_deg=source.start_heading_deg,
+            start_steer_deg=source.start_steer_deg,
+            end_steer_deg=source.end_steer_deg,
+            full_stops=dict(source.full_stops),
+        )
+        self.swept_paths.append(path)
+        self._refresh_path_picker()
+        self.path_combo.setCurrentIndex(self.path_combo.findData(path.id))
+        self.status.showMessage(f"Copied {source.name} to {name}")
+
     @undoable("Rename path")
     def rename_swept_path(self) -> None:
         path = self.active_path
@@ -1118,6 +1311,7 @@ class MainWindow(QMainWindow):
         elif len(self.route_points) >= 2 and self.document is not None:
             self.calculate_envelope(show_errors=False)
         self._render_start_pose()
+        self._render_waypoint_pose()
         self._update_waypoint_focus()
         self._refresh_path_tree()
         self._update_export_state()
@@ -1373,34 +1567,124 @@ class MainWindow(QMainWindow):
                 self.simulation_scale,
             )
 
-    def _toggle_playback(self) -> None:
-        if self.simulation_result is None:
+    # ---- Playback ------------------------------------------------------------------
+
+    PLAYBACK_STOP_HOLD = 8      # frames stopped before the wheels turn
+    PLAYBACK_STEER_FRAMES = 18  # frames turning the wheels while stopped
+    PLAYBACK_SET_OFF_HOLD = 6   # frames with the wheels set, before moving off
+
+    def _playback_timeline(self) -> list[tuple[int, tuple[float, float] | None]]:
+        """Frames of (pose index, wheel angles) for the active result.
+
+        The vehicle moves along its poses, holds at each full stop, turns its
+        wheels to the angle it sets off with, then drives on.
+        """
+        result = self.simulation_result
+        if result is None or not result.steer_axle_path:
+            return []
+        cached = getattr(self, "_timeline_cache", None)
+        if cached is not None and cached[0] is result:
+            return cached[1]
+        path = result.steer_axle_path
+        wheels = result.front_wheel_angles_deg
+        count = len(path)
+        stops = {index for index in range(count - 1) if math.dist(path[index], path[index + 1]) < 1e-9}
+        stride = max(1, count // 240)
+        frames: list[tuple[int, tuple[float, float] | None]] = [(0, None)] * self.PLAYBACK_SET_OFF_HOLD
+        index = 0
+        while index < count:
+            frames.append((index, None))
+            if index in stops:
+                arrive, leave = wheels[index], wheels[index + 1]
+                frames.extend([(index, None)] * self.PLAYBACK_STOP_HOLD)
+                for step in range(1, self.PLAYBACK_STEER_FRAMES + 1):
+                    t = step / self.PLAYBACK_STEER_FRAMES
+                    frames.append((index, (arrive[0] + (leave[0] - arrive[0]) * t,
+                                           arrive[1] + (leave[1] - arrive[1]) * t)))
+                frames.extend([(index + 1, None)] * self.PLAYBACK_SET_OFF_HOLD)
+                index += 1
+                continue
+            following = min(count - 1, index + stride)
+            # Never step over a stop.
+            upcoming = [stop for stop in stops if index < stop <= following]
+            index = min(upcoming) if upcoming else (following if following > index else count)
+        if frames[-1][0] != count - 1:
+            frames.append((count - 1, None))
+        self._timeline_cache = (result, frames)
+        return frames
+
+    def _render_playback_frame(self, position: int) -> None:
+        frames = self._playback_timeline()
+        if not frames or self.simulation_result is None:
+            return
+        position = max(0, min(position, len(frames) - 1))
+        self._playback_position = position
+        self._render_travel_positions(
+            self.simulation_result,
+            self.vehicle_geometries[self.active_path.vehicle_id],
+            self.simulation_scale,
+            playback=frames[position],
+        )
+
+    def _set_playback_slider(self, position: int) -> None:
+        frames = self._playback_timeline()
+        self.playback_slider.blockSignals(True)
+        self.playback_slider.setValue(
+            round(position / max(1, len(frames) - 1) * self.playback_slider.maximum())
+        )
+        self.playback_slider.blockSignals(False)
+
+    def play_playback(self) -> None:
+        frames = self._playback_timeline()
+        if not frames:
             self.status.showMessage("Calculate a vehicle path before playback")
-        elif self.playback_timer.isActive():
-            self.playback_timer.stop()
-            self.playback_button.setText("Play route")
-        else:
-            if self.playback_slider.value() >= self.playback_slider.maximum():
-                self.playback_slider.setValue(0)
-            self.playback_button.setText("Pause")
-            self.playback_timer.start()
+            return
+        position = getattr(self, "_playback_position", 0)
+        if position >= len(frames) - 1:
+            position = 0
+        self._render_playback_frame(position)
+        self.playback_timer.start()
+        self.playback_button.setText("Pause")
+        self.status.showMessage("Playing the route · the vehicle holds and turns its wheels at each full stop")
 
-    def _advance_playback(self) -> None:
-        value = self.playback_slider.value() + 5
-        if value >= self.playback_slider.maximum():
-            value = self.playback_slider.maximum()
-            self.playback_timer.stop()
-            self.playback_button.setText("Play route")
-        self.playback_slider.setValue(value)
+    def pause_playback(self) -> None:
+        self.playback_timer.stop()
+        self.playback_button.setText("Play route")
 
-    def _playback_slider_changed(self, value: int) -> None:
+    def stop_playback(self) -> None:
+        self.playback_timer.stop()
+        self.playback_button.setText("Play route")
+        self._playback_position = 0
+        self._set_playback_slider(0)
         if self.simulation_result is not None:
-            self._render_travel_positions(
+            self._render_current_vehicle(
                 self.simulation_result,
                 self.vehicle_geometries[self.active_path.vehicle_id],
                 self.simulation_scale,
-                playback_fraction=value / self.playback_slider.maximum(),
             )
+
+    def _toggle_playback(self) -> None:
+        if self.playback_timer.isActive():
+            self.pause_playback()
+        else:
+            self.play_playback()
+
+    def _advance_playback(self) -> None:
+        frames = self._playback_timeline()
+        if not frames:
+            self.pause_playback()
+            return
+        position = getattr(self, "_playback_position", 0) + 1
+        if position >= len(frames) - 1:
+            position = len(frames) - 1
+            self.pause_playback()
+        self._render_playback_frame(position)
+        self._set_playback_slider(position)
+
+    def _playback_slider_changed(self, value: int) -> None:
+        frames = self._playback_timeline()
+        if frames:
+            self._render_playback_frame(round(value / self.playback_slider.maximum() * (len(frames) - 1)))
 
     def _begin_vehicle_station_mode(self) -> None:
         if self.simulation_result is None or len(self.simulation_result.steer_axle_path) < 2:
@@ -1593,6 +1877,18 @@ class MainWindow(QMainWindow):
         view_menu.addSeparator()
         view_menu.addAction(self.vehicle_dock.toggleViewAction())
         view_menu.addAction(self.display_dock.toggleViewAction())
+        view_menu.addSeparator()
+        appearance_menu = view_menu.addMenu(action_icon("theme"), "&Appearance")
+        appearance_group = QActionGroup(self)
+        appearance_group.setExclusive(True)
+        self.theme_actions: dict[str, QAction] = {}
+        for key, text in ((theme.DARK, "&Dark mode"), (theme.LIGHT, "&Light mode")):
+            action = QAction(text, self)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked=False, k=key: self.apply_theme(k))
+            appearance_group.addAction(action)
+            appearance_menu.addAction(action)
+            self.theme_actions[key] = action
 
         vehicle_menu = self.menuBar().addMenu("&Vehicle")
         self.reverse_action = QAction("Next segment: Forward", self)
@@ -1650,7 +1946,7 @@ class MainWindow(QMainWindow):
         fit_action.setIconText("Fit view")
         self.fit_action = fit_action
 
-        # One ribbon: a tab per stage of the study, each a row of tool groups.
+        # One ribbon: a tab per stage of the study, each a row of named tool groups.
         ribbon_bar = QToolBar("Ribbon")
         ribbon_bar.setObjectName("ribbonBar")
         ribbon_bar.setMovable(False)
@@ -1664,20 +1960,53 @@ class MainWindow(QMainWindow):
         self.ribbon.setStyleSheet(
             "#ribbon::pane { border: 0; border-top: 1px solid #111315; }"
             "#ribbon > QTabBar::tab { padding: 6px 16px; }"
+            "#ribbonGroupCaption { color: #838c92; font-size: 11px; padding: 0 0 3px 0; }"
+            "#ribbonGroupRule { background: #475359; }"
         )
         self.ribbon.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.ribbon.tabBar().setDrawBase(False)
         ribbon_bar.addWidget(self.ribbon)
-        self.ribbon_tabs: dict[str, QToolBar] = {}
+        self.ribbon_tabs: dict[str, QWidget] = {}
+        self.ribbon_groups: dict[str, list[tuple[str, QToolBar]]] = {}
 
-        def ribbon_tab(name: str) -> QToolBar:
-            page = QToolBar(name)
-            page.setMovable(False)
-            page.setIconSize(QSize(22, 22))
-            page.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        def ribbon_tab(name: str) -> QWidget:
+            page = QWidget()
+            row = QHBoxLayout(page)
+            row.setContentsMargins(4, 2, 4, 0)
+            row.setSpacing(0)
+            row.addStretch(1)
             self.ribbon.addTab(page, name)
             self.ribbon_tabs[name] = page
+            self.ribbon_groups[name] = []
             return page
+
+        def ribbon_group(page: QWidget, title: str) -> QToolBar:
+            """A named section of a ribbon tab: its tools above, its name below."""
+            row = page.layout()
+            name = next(tab for tab, widget in self.ribbon_tabs.items() if widget is page)
+            if self.ribbon_groups[name]:
+                rule = QFrame()
+                rule.setObjectName("ribbonGroupRule")
+                rule.setFixedWidth(1)
+                rule.setContentsMargins(0, 6, 0, 6)
+                row.insertWidget(row.count() - 1, rule)
+            group = QWidget()
+            column = QVBoxLayout(group)
+            column.setContentsMargins(4, 0, 4, 0)
+            column.setSpacing(0)
+            tools = QToolBar(title)
+            tools.setMovable(False)
+            tools.setIconSize(QSize(22, 22))
+            tools.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            tools.setStyleSheet("QToolBar { border: 0; padding: 3px 2px 0 2px; }")
+            caption = QLabel(title)
+            caption.setObjectName("ribbonGroupCaption")
+            caption.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            column.addWidget(tools)
+            column.addWidget(caption)
+            row.insertWidget(row.count() - 1, group)
+            self.ribbon_groups[name].append((title, tools))
+            return tools
 
         def panel_action(dock: QDockWidget, icon: str, text: str) -> QAction:
             action = dock.toggleViewAction()
@@ -1694,29 +2023,31 @@ class MainWindow(QMainWindow):
         quick.addAction(self.redo_action)
         self.ribbon.setCornerWidget(quick, Qt.Corner.TopRightCorner)
 
-        # Configuration: the file, the drawing scale and the design vehicles.
+        # Configuration: the file, the design vehicles and the panels.
         configuration = ribbon_tab("Configuration")
+        group = ribbon_group(configuration, "Project")
         self.open_action.setIconText("Open")
-        configuration.addAction(self.open_action)
-        configuration.addAction(self.project_action)
-        configuration.addAction(self.project_as_action)
-        configuration.addSeparator()
+        group.addAction(self.open_action)
+        group.addAction(self.project_action)
+        group.addAction(self.project_as_action)
+        group = ribbon_group(configuration, "Vehicle")
         self.edit_geometry_action = QAction(action_icon("geometry"), "Edit geometry", self)
         self.edit_geometry_action.triggered.connect(self.edit_vehicle_geometry)
-        configuration.addAction(self.edit_geometry_action)
+        group.addAction(self.edit_geometry_action)
         self.save_vehicle_action = QAction(action_icon("project"), "Save custom vehicle", self)
         self.save_vehicle_action.setIconText("Save vehicle")
         self.save_vehicle_action.triggered.connect(self.save_custom_vehicle)
-        configuration.addAction(self.save_vehicle_action)
+        group.addAction(self.save_vehicle_action)
         self.minimum_radius_action = QAction(action_icon("radius"), "Use minimum steer-axle radius", self)
         self.minimum_radius_action.setIconText("Minimum radius")
         self.minimum_radius_action.triggered.connect(self._use_minimum_turn_radius)
-        configuration.addAction(self.minimum_radius_action)
-        configuration.addSeparator()
-        configuration.addAction(panel_action(self.vehicle_dock, "panel", "Parameters"))
+        group.addAction(self.minimum_radius_action)
+        group = ribbon_group(configuration, "Panels")
+        group.addAction(panel_action(self.vehicle_dock, "panel", "Parameters"))
 
         # Path: place the vehicle, manage paths, draw and edit waypoints, steering.
         path_tab = ribbon_tab("Path")
+        group = ribbon_group(path_tab, "Vehicle")
         self.ribbon_vehicle_combo = QComboBox()
         self.ribbon_vehicle_combo.setModel(self.vehicle_combo.model())
         self.ribbon_vehicle_combo.setSizeAdjustPolicy(
@@ -1729,7 +2060,7 @@ class MainWindow(QMainWindow):
         )
         self.ribbon_vehicle_combo.setCurrentIndex(self.vehicle_combo.currentIndex())
         self.ribbon_vehicle_combo.activated.connect(self._ribbon_vehicle_chosen)
-        path_tab.addWidget(self.ribbon_vehicle_combo)
+        group.addWidget(self.ribbon_vehicle_combo)
         self.place_vehicle_action = QAction(action_icon("place-vehicle"), "Place vehicle", self)
         self.place_vehicle_action.setCheckable(True)
         self.place_vehicle_action.setEnabled(False)
@@ -1737,74 +2068,160 @@ class MainWindow(QMainWindow):
             "Click to place the design vehicle, move the pointer to turn it, click again to fix the start"
         )
         self.place_vehicle_action.triggered.connect(self._place_vehicle_triggered)
-        path_tab.addAction(self.place_vehicle_action)
-        path_tab.addSeparator()
+        group.addAction(self.place_vehicle_action)
 
+        group = ribbon_group(path_tab, "Paths")
         self.path_combo = QComboBox()
         self.path_combo.setMinimumContentsLength(12)
         self.path_combo.setAccessibleName("Active swept path")
         self.path_combo.setToolTip("Active swept path")
         self._refresh_path_picker()
         self.path_combo.currentIndexChanged.connect(self._path_selection_changed)
-        path_tab.addWidget(self.path_combo)
+        group.addWidget(self.path_combo)
         new_path_action = QAction(action_icon("add"), "New path", self)
         new_path_action.triggered.connect(self.new_swept_path)
-        path_tab.addAction(new_path_action)
+        group.addAction(new_path_action)
+        self.copy_path_action = QAction(action_icon("copy-path"), "Copy path", self)
+        self.copy_path_action.setToolTip("Duplicate the active path with its vehicle, waypoints and steering")
+        self.copy_path_action.triggered.connect(self.copy_swept_path)
+        group.addAction(self.copy_path_action)
         rename_path_action = QAction(action_icon("rename"), "Rename", self)
         rename_path_action.triggered.connect(self.rename_swept_path)
-        path_tab.addAction(rename_path_action)
+        group.addAction(rename_path_action)
         remove_path_action = QAction(action_icon("remove"), "Remove", self)
         remove_path_action.triggered.connect(self.remove_swept_path)
-        path_tab.addAction(remove_path_action)
-        path_tab.addSeparator()
-        path_tab.addAction(self.reverse_action)
-        path_tab.addAction(self.draw_action)
-        path_tab.addAction(self.finish_action)
-        path_tab.addAction(insert_action)
-        path_tab.addAction(delete_waypoints_action)
-        path_tab.addAction(clear_action)
-        path_tab.addSeparator()
-        path_tab.addAction(panel_action(self.steering_dock, "steering", "Steering controls"))
-        path_tab.addAction(self.calculate_action)
+        group.addAction(remove_path_action)
+
+        group = ribbon_group(path_tab, "Waypoints")
+        group.addAction(self.reverse_action)
+        group.addAction(self.draw_action)
+        group.addAction(self.finish_action)
+        group.addAction(insert_action)
+        group.addAction(delete_waypoints_action)
+        group.addAction(clear_action)
+        group = ribbon_group(path_tab, "Steering")
+        group.addAction(panel_action(self.steering_dock, "steering", "Steering controls"))
+        group = ribbon_group(path_tab, "Analysis")
+        group.addAction(self.calculate_action)
 
         # Parking: reserved for parking-layout tools.
         parking = ribbon_tab("Parking")
-        parking_note = QLabel("  Parking layout tools will be added here.")
-        parking_note.setStyleSheet("color: #838c92; padding: 18px 8px;")
-        parking.addWidget(parking_note)
+        group = ribbon_group(parking, "Parking lot")
+        self.parking_layout_combo = QComboBox()
+        for key, text in LAYOUTS.items():
+            self.parking_layout_combo.addItem(text, key)
+        self.parking_layout_combo.setAccessibleName("Parking layout")
+        self.parking_layout_combo.setToolTip("Bay layout for the next parking lot")
+        group.addWidget(self.parking_layout_combo)
+        self.parking_angle_spin = QDoubleSpinBox()
+        self.parking_angle_spin.setRange(30.0, 75.0)
+        self.parking_angle_spin.setDecimals(0)
+        self.parking_angle_spin.setSingleStep(5.0)
+        self.parking_angle_spin.setValue(45.0)
+        self.parking_angle_spin.setSuffix("°")
+        self.parking_angle_spin.setAccessibleName("Bay angle")
+        self.parking_angle_spin.setToolTip("Angle between the bays and the aisle, for angled bays")
+        self.parking_angle_spin.setEnabled(False)
+        group.addWidget(self.parking_angle_spin)
+        self.parking_layout_combo.currentIndexChanged.connect(
+            lambda _i: self.parking_angle_spin.setEnabled(self.parking_layout_combo.currentData() == ANGLED)
+        )
+        self.parking_lot_action = QAction(action_icon("parking"), "Parking lot", self)
+        self.parking_lot_action.setCheckable(True)
+        self.parking_lot_action.setEnabled(False)
+        self.parking_lot_action.setToolTip(
+            "Click the start and end of the bays' aisle edge. Bays fill the line on its left; "
+            "edit the lot to flip the side or change dimensions."
+        )
+        self.parking_lot_action.toggled.connect(self._parking_lot_toggled)
+        group.addAction(self.parking_lot_action)
+        self.edit_parking_action = QAction(action_icon("geometry"), "Edit lot", self)
+        self.edit_parking_action.setToolTip("Change the selected parking lot's layout and dimensions")
+        self.edit_parking_action.triggered.connect(self.edit_parking_lot)
+        group.addAction(self.edit_parking_action)
+        self.remove_parking_action = QAction(action_icon("remove"), "Remove lot", self)
+        self.remove_parking_action.triggered.connect(self.remove_parking_lot)
+        group.addAction(self.remove_parking_action)
+        group = ribbon_group(parking, "AS 2890.1")
+        self.design_envelope_action = QAction(action_icon("envelope"), "Design envelope", self)
+        self.design_envelope_action.setCheckable(True)
+        self.design_envelope_action.setEnabled(False)
+        self.design_envelope_action.setToolTip(
+            "Place the parked-vehicle design envelope (AS/NZS 2890.1 Figure 5.2): click to place, "
+            "move the pointer round the protractor to turn it, click again to fix"
+        )
+        self.design_envelope_action.toggled.connect(self._design_envelope_toggled)
+        group.addAction(self.design_envelope_action)
+        self.lot_envelopes_action = QAction(action_icon("layer"), "Lot envelopes", self)
+        self.lot_envelopes_action.setCheckable(True)
+        self.lot_envelopes_action.setToolTip(
+            "Show the Figure 5.2 design envelope in every bay of every parking lot"
+        )
+        self.lot_envelopes_action.setChecked(
+            QSettings("OpenArch", "OpenArchSweptPaths").value("parking_envelope", False, type=bool)
+        )
+        self.lot_envelopes_action.toggled.connect(self._lot_envelopes_toggled)
+        group.addAction(self.lot_envelopes_action)
 
         # Visualisation: the view, what is drawn, playback and clearance.
         visualisation = ribbon_tab("Visualisation")
-        visualisation.addAction(fit_action)
-        visualisation.addSeparator()
-        for checkbox, icon, text in (
+        group = ribbon_group(visualisation, "View")
+        group.addAction(fit_action)
+        group = ribbon_group(visualisation, "Layers")
+        toggles = [
             (self.outside_visible, "envelope", "Envelope"),
             (self.vehicle_visible, "layer", "Vehicle"),
             (self.wheels_visible, "wheels", "Wheels"),
+        ]
+        for checkbox, icon, text in toggles:
+            group.addAction(self._mirror_checkbox(checkbox, icon, text))
+        group = ribbon_group(visualisation, "Positions")
+        for checkbox, icon, text in (
             (self.show_start_position, "start-position", "Start position"),
             (self.show_end_position, "end-position", "End position"),
         ):
-            visualisation.addAction(self._mirror_checkbox(checkbox, icon, text))
-        visualisation.addSeparator()
+            group.addAction(self._mirror_checkbox(checkbox, icon, text))
         self.place_station_action = QAction(action_icon("positions"), "Place vehicle on route", self)
         self.place_station_action.setIconText("Vehicle on route")
         self.place_station_action.triggered.connect(self._begin_vehicle_station_mode)
-        visualisation.addAction(self.place_station_action)
-        self.play_action = QAction(action_icon("play"), "Play route", self)
-        self.play_action.triggered.connect(self._toggle_playback)
-        visualisation.addAction(self.play_action)
+        group.addAction(self.place_station_action)
+        group = ribbon_group(visualisation, "Playback")
+        self.play_action = QAction(action_icon("play"), "Play", self)
+        self.play_action.setToolTip("Drive the vehicle along the route; it holds and turns its wheels at full stops")
+        self.play_action.triggered.connect(self.play_playback)
+        group.addAction(self.play_action)
+        self.pause_action = QAction(action_icon("pause"), "Pause", self)
+        self.pause_action.triggered.connect(self.pause_playback)
+        group.addAction(self.pause_action)
+        self.stop_action = QAction(action_icon("stop"), "Stop", self)
+        self.stop_action.setToolTip("Stop playback and return to the start")
+        self.stop_action.triggered.connect(self.stop_playback)
+        group.addAction(self.stop_action)
+        group = ribbon_group(visualisation, "Analysis")
         self.clearance_action = QAction(action_icon("clearance"), "Check clearance", self)
         self.clearance_action.setToolTip("Check the swept envelope against the site layers ticked in the Display panel")
         self.clearance_action.triggered.connect(self.check_clearance)
-        visualisation.addAction(self.clearance_action)
-        visualisation.addSeparator()
-        visualisation.addAction(panel_action(self.display_dock, "panel", "Display panel"))
+        group.addAction(self.clearance_action)
+        group = ribbon_group(visualisation, "Panels")
+        group.addAction(panel_action(self.display_dock, "panel", "Display panel"))
 
-        # Export: drawings and the analysis report.
+        # Export: drawings, the report and the snapshot frame.
         export = ribbon_tab("Export")
-        export.addAction(self.export_action)
-        export.addAction(self.save_copy_action)
-        export.addAction(self.report_action)
+        group = ribbon_group(export, "Drawings")
+        group.addAction(self.export_action)
+        group.addAction(self.save_copy_action)
+        group = ribbon_group(export, "Report")
+        group.addAction(self.report_action)
+        group = ribbon_group(export, "Snapshot")
+        self.snapshot_action = QAction(action_icon("snapshot"), "Snapshot frame", self)
+        self.snapshot_action.setIconText("Snapshot")
+        self.snapshot_action.setCheckable(True)
+        self.snapshot_action.setToolTip(
+            "Show a frame marking the area to export. Drag it to move it and drag a handle to resize it; "
+            "PDF export of the framed area will use it."
+        )
+        self.snapshot_action.toggled.connect(self._snapshot_toggled)
+        group.addAction(self.snapshot_action)
         self.ribbon.setCurrentWidget(path_tab)
 
         help_menu = self.menuBar().addMenu("&Help")
@@ -1868,6 +2285,7 @@ class MainWindow(QMainWindow):
         self.view.setScene(scene)
         self.view.scene = scene
         scene.selectionChanged.connect(self._waypoint_selection_changed)
+        scene.changed.connect(self._queue_scene_recolor)
         previous_scene.deleteLater()
         if self._background_tempdir:
             self._background_tempdir.cleanup()
@@ -1892,7 +2310,17 @@ class MainWindow(QMainWindow):
         self.envelope_items.clear()
         self.placement_items.clear()
         self.start_pose_items.clear()
+        self.waypoint_pose_items.clear()
         self.protractor_item = None
+        self.snapshot_item = None
+        self.snapshot_frame = project.snapshot_frame if project else None
+        self.parking_items.clear()
+        self.parking_lots = list(project.parking_lots) if project else []
+        self.envelope_templates = list(project.envelope_templates) if project else []
+        self.cancel_parking_lot()
+        self.snapshot_action.blockSignals(True)
+        self.snapshot_action.setChecked(self.snapshot_frame is not None)
+        self.snapshot_action.blockSignals(False)
         self.envelope_geometry = None
         self.simulation_result = None
         self._path_switching = True
@@ -1936,8 +2364,12 @@ class MainWindow(QMainWindow):
                 )
         self.active_path_id = ""
         self._path_selection_changed(self.path_combo.currentIndex())
+        self._render_snapshot_frame()
         self.draw_action.setEnabled(True)
         self.place_vehicle_action.setEnabled(True)
+        self.parking_lot_action.setEnabled(True)
+        self.design_envelope_action.setEnabled(True)
+        self._render_parking()
         self.setWindowTitle(f"{path.name} | OpenArch Swept Paths")
         path_count = len(self.swept_paths)
         path_label = "path" if path_count == 1 else "paths"
@@ -1962,7 +2394,10 @@ class MainWindow(QMainWindow):
             ) for p in self.swept_paths),
             self.active_path_id, self.units_spin.value(),
             dict(self.vehicle_definitions), dict(self.vehicle_geometries),
-            tuple(c.isChecked() for c in self._display_controls().values())
+            tuple(c.isChecked() for c in self._display_controls().values()),
+            self.snapshot_frame,
+            tuple(lot.frozen() for lot in self.parking_lots),
+            tuple(t.frozen() for t in self.envelope_templates),
         )
 
     def _record_edit(self, label):
@@ -2031,11 +2466,363 @@ class MainWindow(QMainWindow):
                         "wheel": self.wheels_visible}.get(group)
             if checkbox is not None:
                 item.setVisible(checkbox.isChecked())
+        self.snapshot_frame = state.snapshot_frame
+        self._render_snapshot_frame()
+        self.parking_lots = [ParkingLot.thaw(lot) for lot in state.parking]
+        self.envelope_templates = [EnvelopeTemplate.thaw(t) for t in state.templates]
+        self._render_parking()
         if drawing:
             self.draw_action.setChecked(True)
             self.set_drawing_mode(True)
         self._history_current = self._capture_history()
         self._history_restoring = False
+
+    def ribbon_actions(self, tab: str) -> list[QAction]:
+        """Every action of a ribbon tab, group by group, left to right."""
+        return [action for _title, tools in self.ribbon_groups[tab] for action in tools.actions()]
+
+    # Dark and light mode ----------------------------------------------------
+
+    def apply_theme(self, name: str, *, remember: bool = True) -> None:
+        theme.set_current(name)
+        if remember:
+            QSettings("OpenArch", "OpenArchSweptPaths").setValue("theme", theme.current())
+        for key, action in getattr(self, "theme_actions", {}).items():
+            action.setChecked(key == theme.current())
+        theme.restyle_widgets(QApplication.allWidgets())
+        self.view.setBackgroundBrush(theme.tone("#1b1d20"))
+        theme.recolor_scene(self.view.scene, everything=True)
+        for widget in QApplication.allWidgets():
+            widget.update()
+        self.view.viewport().update()
+
+    def _queue_scene_recolor(self, *_args) -> None:
+        # Dark items are drawn as designed; only light mode needs a pass.
+        if theme.is_light() and not self._scene_recolor_timer.isActive():
+            self._scene_recolor_timer.start()
+
+    def _recolor_scene(self) -> None:
+        theme.recolor_scene(self.view.scene)
+
+    # Parking ----------------------------------------------------------------
+
+    def _begin_parking_tool(self, tool: str) -> bool:
+        if self.document is None:
+            return False
+        self.cancel_parking_lot()
+        if self.view.drawing_mode:
+            self.draw_action.setChecked(False)
+            self.set_drawing_mode(False)
+        self.cancel_vehicle_placement()
+        self.view.parking_mode = True
+        self._parking_tool = tool
+        self.view.setCursor(Qt.CursorShape.CrossCursor)
+        self.view.setFocus()
+        action = self.parking_lot_action if tool == "lot" else self.design_envelope_action
+        action.blockSignals(True)
+        action.setChecked(True)
+        action.blockSignals(False)
+        return True
+
+    def _parking_lot_toggled(self, on: bool) -> None:
+        if on and self._begin_parking_tool("lot"):
+            self.status.showMessage("Parking lot: click the start of the bays' aisle edge · Esc or right-click cancels")
+        else:
+            self.cancel_parking_lot()
+
+    def _design_envelope_toggled(self, on: bool) -> None:
+        if on and self._begin_parking_tool("envelope"):
+            self._envelope_stage = "position"
+            self._envelope_point = None
+            self.status.showMessage(
+                "Design envelope: click to place it · Esc or right-click cancels"
+            )
+        else:
+            self.cancel_parking_lot()
+
+    def cancel_parking_lot(self) -> None:
+        self.view.parking_mode = False
+        self._parking_start = None
+        self._parking_tool = ""
+        self._envelope_stage = ""
+        self._envelope_point = None
+        self.view.setCursor(Qt.CursorShape.ArrowCursor)
+        for name in ("parking_lot_action", "design_envelope_action"):
+            action = getattr(self, name, None)
+            if action is not None and action.isChecked():
+                action.blockSignals(True)
+                action.setChecked(False)
+                action.blockSignals(False)
+        if hasattr(self, "parking_items"):
+            self._render_parking()
+
+    def _new_lot(self, start, end) -> ParkingLot:
+        layout = self.parking_layout_combo.currentData()
+        return ParkingLot.new(start, end, layout, self.parking_angle_spin.value())
+
+    def _parking_moved(self, x: float, y: float) -> None:
+        if self._parking_tool == "envelope":
+            self._envelope_moved(x, y)
+            return
+        if self._parking_start is not None:
+            self._render_parking(preview=self._new_lot(self._parking_start, (x, y)))
+
+    def _parking_clicked(self, x: float, y: float) -> None:
+        if self._parking_tool == "envelope":
+            self._envelope_clicked(x, y)
+            return
+        if self._parking_start is None:
+            self._parking_start = (x, y)
+            self.status.showMessage("Parking lot: click the end of the row")
+            return
+        lot = self._new_lot(self._parking_start, (x, y))
+        geometry = lot_geometry(lot, self.units_spin.value())
+        if geometry is None or not geometry.bays:
+            self.status.showMessage("The row is too short for one bay; click a further end point", 5000)
+            return
+        self.parking_lots.append(lot)
+        self._selected_lot_id = lot.id
+        self.cancel_parking_lot()
+        self._record_edit("Add parking lot")
+        self.status.showMessage(geometry.label, 6000)
+
+    def _selected_lot(self) -> ParkingLot | None:
+        try:
+            for item in self.view.scene.selectedItems():
+                lot_id = item.data(1)
+                if isinstance(lot_id, str) and lot_id.startswith("parking:"):
+                    found = next((l for l in self._parking_objects() if l.id == lot_id[8:]), None)
+                    if found is not None:
+                        return found
+        except RuntimeError:
+            pass
+        lot_id = getattr(self, "_selected_lot_id", None)
+        lot = next((l for l in self._parking_objects() if l.id == lot_id), None)
+        if lot is None and len(self._parking_objects()) == 1:
+            lot = self._parking_objects()[0]
+        return lot
+
+    def _parking_objects(self) -> list:
+        return [*self.parking_lots, *self.envelope_templates]
+
+    def edit_parking_lot(self) -> None:
+        lot = self._selected_lot()
+        if lot is None:
+            self.status.showMessage("Select a parking lot (click its aisle or bays) to edit it", 5000)
+            return
+        dialog = ParkingLotDialog(self, lot)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        collection = self.parking_lots if isinstance(lot, ParkingLot) else self.envelope_templates
+        index = next(i for i, l in enumerate(collection) if l.id == lot.id)
+        collection[index] = dialog.result_lot()
+        self._render_parking()
+        self._record_edit("Edit parking lot" if isinstance(lot, ParkingLot) else "Edit design envelope")
+
+    def remove_parking_lot(self) -> None:
+        lot = self._selected_lot()
+        if lot is None:
+            self.status.showMessage("Select a parking lot to remove it", 5000)
+            return
+        self.parking_lots = [l for l in self.parking_lots if l.id != lot.id]
+        self.envelope_templates = [t for t in self.envelope_templates if t.id != lot.id]
+        self._render_parking()
+        self._record_edit("Remove parking lot" if isinstance(lot, ParkingLot) else "Remove design envelope")
+
+    def _lot_envelopes_toggled(self, shown: bool) -> None:
+        QSettings("OpenArch", "OpenArchSweptPaths").setValue("parking_envelope", shown)
+        self._render_parking()
+
+    def _envelope_moved(self, x: float, y: float) -> None:
+        if self._envelope_stage == "position":
+            self._envelope_point = (x, y)
+        elif self._envelope_stage == "heading" and self._envelope_point is not None:
+            ax, ay = self._envelope_point
+            if math.hypot(x - ax, y - ay) < 1e-9:
+                return
+            heading = wrap_degrees(math.degrees(math.atan2(y - ay, x - ax)))
+            if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+                heading = round(heading / 15.0) * 15.0 % 360.0
+            self._envelope_heading = heading
+            self.status.showMessage(
+                f"Envelope facing {heading:.1f}° · click to fix · Shift snaps to 15° · Esc cancels"
+            )
+        self._render_parking()
+
+    def _envelope_clicked(self, x: float, y: float) -> None:
+        if self._envelope_stage == "position":
+            self._envelope_point = (x, y)
+            self._envelope_stage = "heading"
+            self.view.setCursor(Qt.CursorShape.SizeAllCursor)
+            self.status.showMessage(
+                "Move the pointer around the envelope to turn it · click to fix it"
+            )
+            self._render_parking()
+        elif self._envelope_stage == "heading" and self._envelope_point is not None:
+            template = EnvelopeTemplate.new(self._envelope_point, self._envelope_heading)
+            self.envelope_templates.append(template)
+            self._selected_lot_id = template.id
+            self.cancel_parking_lot()
+            self._record_edit("Place design envelope")
+            self.status.showMessage("Design envelope placed · AS/NZS 2890.1 Figure 5.2", 5000)
+
+    def _envelope_preview(self) -> EnvelopeTemplate | None:
+        if self._parking_tool != "envelope" or self._envelope_point is None:
+            return None
+        return EnvelopeTemplate("preview", self._envelope_point, self._envelope_heading)
+
+    def _render_parking(self, preview: ParkingLot | None = None) -> None:
+        for item in self.parking_items:
+            try:
+                if item.scene() is self.view.scene:
+                    self.view.scene.removeItem(item)
+            except RuntimeError:
+                pass
+        self.parking_items.clear()
+        if self.document is None:
+            return
+        scale = self.units_spin.value()
+        envelopes = self.lot_envelopes_action.isChecked()
+        lots = [(lot, False) for lot in self.parking_lots]
+        if preview is not None:
+            lots.append((preview, True))
+        selected = getattr(self, "_selected_lot_id", None)
+
+        def polygon(points):
+            return QPolygonF([QPointF(x, -y) for x, y in points])
+
+        for lot, ghost in lots:
+            geometry = lot_geometry(lot, scale)
+            if geometry is None:
+                continue
+            tag = f"parking:{lot.id}"
+            aisle = QGraphicsPolygonItem(polygon(geometry.aisle))
+            pen = QPen(QColor("#8a949b"), 0, Qt.PenStyle.DashLine)
+            aisle.setPen(pen)
+            aisle.setBrush(QColor(138, 148, 155, 26))
+            aisle.setZValue(40)
+            aisle.setToolTip(geometry.label)
+            items = [aisle]
+            line = QColor("#e8ecef" if not ghost else "#9fd3c3")
+            for bay in geometry.bays:
+                item = QGraphicsPolygonItem(polygon(bay))
+                item.setPen(QPen(line, 0))
+                item.setBrush(QColor(232, 236, 239, 14))
+                item.setZValue(41)
+                item.setToolTip(geometry.label)
+                items.append(item)
+            if envelopes:
+                for outline in geometry.envelopes:
+                    item = QGraphicsPolygonItem(polygon(outline))
+                    item.setPen(QPen(QColor("#e8a33d"), 0, Qt.PenStyle.DashLine))
+                    item.setBrush(QColor(232, 163, 61, 34))
+                    item.setZValue(42)
+                    item.setToolTip("AS/NZS 2890.1 Fig 5.2 design envelope · keep clear of columns and walls")
+                    items.append(item)
+            label = QGraphicsSimpleTextItem(geometry.label)
+            label.setBrush(QColor("#c9d0d5"))
+            label.setFont(QFont("Segoe UI", 8))
+            label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            bounds = label.boundingRect()
+            label.setTransform(QTransform.fromTranslate(-bounds.width() / 2, -bounds.height() / 2))
+            label.setPos(geometry.label_at[0], -geometry.label_at[1])
+            label.setZValue(43)
+            items.append(label)
+            for item in items:
+                item.setData(1, tag)
+                if ghost:
+                    item.setOpacity(0.7)
+                elif item is not label:
+                    item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
+                if lot.id == selected and not ghost and item is aisle:
+                    highlight = QPen(QColor("#ffd166"), 0)
+                    highlight.setCosmetic(True)
+                    highlight.setWidthF(2.0)
+                    item.setPen(highlight)
+                self.view.scene.addItem(item)
+                self.parking_items.append(item)
+
+        templates = [(t, False) for t in self.envelope_templates]
+        preview_template = self._envelope_preview()
+        if preview_template is not None:
+            templates.append((preview_template, True))
+        for template, ghost in templates:
+            bay, outline, arrow = template_geometry(template, scale)
+            tag = f"parking:{template.id}"
+            bay_item = QGraphicsPolygonItem(polygon(bay))
+            bay_item.setPen(QPen(QColor("#e8ecef"), 0))
+            bay_item.setBrush(QColor(232, 236, 239, 14))
+            envelope_item = QGraphicsPolygonItem(polygon(outline))
+            envelope_pen = QPen(QColor("#e8a33d"), 0, Qt.PenStyle.DashLine)
+            if template.id == selected and not ghost:
+                envelope_pen = QPen(QColor("#ffd166"), 0)
+                envelope_pen.setCosmetic(True)
+                envelope_pen.setWidthF(2.0)
+            envelope_item.setPen(envelope_pen)
+            envelope_item.setBrush(QColor(232, 163, 61, 40))
+            arrow_item = QGraphicsPolygonItem(polygon(arrow))
+            arrow_item.setPen(QPen(Qt.PenStyle.NoPen))
+            arrow_item.setBrush(QColor("#8fcbb7"))
+            items = [bay_item, envelope_item, arrow_item]
+            for z, item in enumerate(items):
+                item.setZValue(44 + z)
+                item.setToolTip("AS/NZS 2890.1 Fig 5.2 design envelope · keep clear of columns and walls")
+                item.setData(1, tag)
+                if ghost:
+                    item.setOpacity(0.6 if self._envelope_stage == "position" else 0.85)
+                else:
+                    item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
+            if ghost and self._envelope_stage == "heading":
+                reach = math.hypot(template.bay_width_m, template.bay_length_m) / 2
+                items.append(ProtractorItem(template.centre, (reach * 1.12 + 0.8) * scale,
+                                            template.heading_deg))
+            for item in items:
+                self.view.scene.addItem(item)
+                self.parking_items.append(item)
+
+    # Snapshot frame ---------------------------------------------------------
+
+    def _snapshot_toggled(self, shown: bool) -> None:
+        if shown and self.document is None:
+            self.snapshot_action.blockSignals(True)
+            self.snapshot_action.setChecked(False)
+            self.snapshot_action.blockSignals(False)
+            self.statusBar().showMessage("Open a drawing before framing a snapshot.", 4000)
+            return
+        if shown and self.snapshot_frame is None:
+            visible = self.view.mapToScene(self.view.viewport().rect()).boundingRect()
+            inset = visible.adjusted(visible.width() * 0.15, visible.height() * 0.15,
+                                     -visible.width() * 0.15, -visible.height() * 0.15)
+            self.snapshot_frame = (inset.left(), -inset.bottom(), inset.right(), -inset.top())
+            self._render_snapshot_frame()
+            self._record_edit("Snapshot frame")
+        else:
+            self._render_snapshot_frame()
+        if shown:
+            self.statusBar().showMessage(
+                "Drag the snapshot frame to move it; drag a handle to resize it.", 5000
+            )
+
+    def _render_snapshot_frame(self) -> None:
+        item = self.snapshot_item
+        if item is not None and item.scene() is not self.view.scene:
+            item = self.snapshot_item = None
+        show = self.snapshot_frame is not None and self.snapshot_action.isChecked()
+        if not show:
+            if item is not None:
+                self.view.scene.removeItem(item)
+                self.snapshot_item = None
+            return
+        if item is None:
+            self.snapshot_item = SnapshotFrameItem(self.snapshot_frame, self._snapshot_changed)
+            self.view.scene.addItem(self.snapshot_item)
+        elif item.drawing_rect() != self.snapshot_frame:
+            item.set_drawing_rect(self.snapshot_frame)
+
+    def _snapshot_changed(self, rect: tuple[float, float, float, float], live: bool) -> None:
+        self.snapshot_frame = tuple(float(v) for v in rect)
+        if not live:
+            self._record_edit("Adjust snapshot frame")
 
     def _display_controls(self):
         return {name: getattr(self, name) for name in (
@@ -2075,7 +2862,9 @@ class MainWindow(QMainWindow):
                           self.vehicle_definitions, self.vehicle_geometries,
                           {k: c.isChecked() for k, c in self._display_controls().items()},
                           [self.clearance_layer_list.item(i).text() for i in range(self.clearance_layer_list.count())
-                           if self.clearance_layer_list.item(i).checkState() == Qt.CheckState.Checked])
+                           if self.clearance_layer_list.item(i).checkState() == Qt.CheckState.Checked],
+                          self.snapshot_frame, list(self.parking_lots),
+                          list(self.envelope_templates))
         try:
             save_project(target, self._background_file, project)
         except Exception as error:
@@ -2526,6 +3315,7 @@ class MainWindow(QMainWindow):
         items = static_vehicle_items(
             geometry, path.points[0], path.start_heading_deg, path.start_steer_deg,
             self.units_spin.value(), rigid_size=size, label=f"Start · {vehicle_name}",
+            direction=-1.0 if path.reverse_segments and path.reverse_segments[0] else 1.0,
         )
         # Label the body centre like the simulated start pose does.
         units = self.units_spin.value()
@@ -2579,6 +3369,14 @@ class MainWindow(QMainWindow):
         return any(path.id == self.active_path_id for path in self.swept_paths)
 
     def _waypoint_selection_changed(self) -> None:
+        try:
+            tags = [item.data(1) for item in self.view.scene.selectedItems()]
+        except RuntimeError:
+            tags = []
+        lot_tag = next((t for t in tags if isinstance(t, str) and t.startswith("parking:")), None)
+        if lot_tag is not None and lot_tag[8:] != getattr(self, "_selected_lot_id", None):
+            self._selected_lot_id = lot_tag[8:]
+            QTimer.singleShot(0, self._render_parking)
         if self._selection_syncing or not self._has_active_path():
             return
         try:
@@ -2671,6 +3469,7 @@ class MainWindow(QMainWindow):
         if index is not None and not 0 <= index < count:
             self._focused_waypoint = index = None
         self._render_protractor()
+        self._render_waypoint_pose()
         self._load_steering_panel()
         if index is not None:
             self._show_steering_dock()
@@ -2680,6 +3479,7 @@ class MainWindow(QMainWindow):
         self.active_path.clearance_summary = None
         self._clear_envelope()
         self._render_start_pose()
+        self._render_waypoint_pose()
         self._queue_live_preview()
         self._preview_fast = live or self.view.drawing_mode
         if not live:
@@ -3136,6 +3936,7 @@ class MainWindow(QMainWindow):
 
     def _clear_envelope(self, *, clear_record: bool = True) -> None:
         self.playback_timer.stop()
+        self._playback_position = 0
         if hasattr(self, "playback_button"):
             self.playback_button.setText("Play route")
             self.playback_slider.setEnabled(False)
@@ -3152,6 +3953,7 @@ class MainWindow(QMainWindow):
             self.active_path.simulation_result = None
             self.active_path.envelope_geometry = None
         self._render_start_pose()
+        self._render_waypoint_pose()
 
     def _render_route(self) -> None:
         self._selection_syncing = True
@@ -3186,6 +3988,7 @@ class MainWindow(QMainWindow):
         finally:
             self._selection_syncing = False
         self._render_start_pose()
+        self._render_waypoint_pose()
         self._update_waypoint_focus()
         self._refresh_path_tree()
 
@@ -3499,6 +4302,7 @@ class MainWindow(QMainWindow):
                 )
             self._render_hover_cursor()
             self._render_start_pose()
+            self._render_waypoint_pose()
             if self._focused_waypoint is not None and not self.steering_panel.steering.slider.isSliderDown():
                 # Refresh the as-driven wheel angle shown for the selected waypoint.
                 self._load_steering_panel()
@@ -3591,7 +4395,7 @@ class MainWindow(QMainWindow):
 
     def _render_travel_positions(
         self, result: SimulationResult, geometry: CombinationGeometry, scale: float,
-        *, playback_fraction: float | None = None,
+        *, playback: tuple[int, tuple[float, float] | None] | None = None,
     ) -> None:
         for item in self.position_items:
             self.view.scene.removeItem(item)
@@ -3602,106 +4406,33 @@ class MainWindow(QMainWindow):
             return
 
         last_index = len(result.steer_axle_path) - 1
-        positions: list[tuple[int, str]] = []
+        positions: list[tuple[int, str, tuple[float, float] | None]] = []
         if self.show_start_position.isChecked():
-            positions.append((0, "Start"))
+            positions.append((0, "Start", None))
         if self.show_end_position.isChecked():
-            positions.append((last_index, "End"))
+            positions.append((last_index, "End", None))
         for station_index, fraction in enumerate(self.active_path.vehicle_stations, start=1):
-            positions.append((round(fraction * last_index), f"Position {station_index}"))
-        if playback_fraction is not None:
-            positions.append((round(playback_fraction * last_index), "Playback"))
+            positions.append((round(fraction * last_index), f"Position {station_index}", None))
+        if playback is not None:
+            positions.append((min(last_index, playback[0]), "Playback", playback[1]))
 
-        colors = ("#f2f4f5", "#c9d0d5", "#aeb7be", "#e3e7eb")
         vehicle_name = self.vehicle_definitions[self.active_path.vehicle_id].name
-        for pose_index, position_name in positions:
-            poses: list[tuple[tuple[float, float], float]] = []
-            for unit_index, (trajectory, unit_geometry) in enumerate(zip(result.units, geometry.units)):
-                reference = trajectory.reference_points[pose_index]
-                heading = trajectory.headings_rad[pose_index]
-                poses.append((reference, heading))
-                forward = (math.cos(heading), math.sin(heading))
-                normal = (-math.sin(heading), math.cos(heading))
-
-                def world(longitudinal: float, lateral: float) -> tuple[float, float]:
-                    return (reference[0] + forward[0] * longitudinal + normal[0] * lateral,
-                            reference[1] + forward[1] * longitudinal + normal[1] * lateral)
-
-                corners = [
-                    world(unit_geometry.front_extent_m, unit_geometry.width_m / 2),
-                    world(unit_geometry.front_extent_m, -unit_geometry.width_m / 2),
-                    world(-unit_geometry.rear_extent_m, -unit_geometry.width_m / 2),
-                    world(-unit_geometry.rear_extent_m, unit_geometry.width_m / 2),
-                ]
-                shape = QPainterPath()
-                shape.moveTo(corners[0][0] * scale, -corners[0][1] * scale)
-                for x, y in corners[1:]:
-                    shape.lineTo(x * scale, -y * scale)
-                shape.closeSubpath()
-                body = QGraphicsPathItem(shape)
-                body.setBrush(QBrush(QColor(20, 22, 24, 165)))
-                pen = QPen(QColor(colors[unit_index % len(colors)]))
-                pen.setCosmetic(True)
-                pen.setWidthF(2.0)
-                body.setPen(pen)
-                body.setZValue(62)
-                body.setToolTip(f"{position_name} · {unit_geometry.name}")
-                self.view.scene.addItem(body)
-                self._tag_display_item(body, "vehicle")
-                self.trace_items.append(body)
-                self.position_items.append(body)
-
-                steer_angles = result.front_wheel_angles_deg[pose_index] if unit_index == 0 else (0.0, 0.0)
-                for axle_offset in unit_geometry.axle_offsets_m:
-                    is_steer = unit_index == 0 and math.isclose(
-                        axle_offset, geometry.steer_axle_m, abs_tol=1e-6
-                    )
-                    for side, angle in zip((1, -1), steer_angles):
-                        wheel_heading = heading + (math.radians(angle) if is_steer else 0.0)
-                        wf = (math.cos(wheel_heading), math.sin(wheel_heading))
-                        wn = (-wf[1], wf[0])
-                        center = world(axle_offset, side * unit_geometry.track_m / 2)
-                        wheel_corners = [
-                            (center[0] + wf[0] * along + wn[0] * across,
-                             center[1] + wf[1] * along + wn[1] * across)
-                            for along, across in ((0.48, 0.12), (0.48, -0.12), (-0.48, -0.12), (-0.48, 0.12))
-                        ]
-                        wheel_shape = QPainterPath()
-                        wheel_shape.moveTo(wheel_corners[0][0] * scale, -wheel_corners[0][1] * scale)
-                        for x, y in wheel_corners[1:]:
-                            wheel_shape.lineTo(x * scale, -y * scale)
-                        wheel_shape.closeSubpath()
-                        wheel = QGraphicsPathItem(wheel_shape)
-                        wheel.setBrush(QBrush(QColor("#17191b")))
-                        wheel.setPen(QPen(QColor("#e24a4a"), 0))
-                        wheel.setZValue(64)
-                        wheel.setToolTip(f"{unit_geometry.name} wheel" + (f" · {angle:.1f}° steer" if is_steer else ""))
-                        self.view.scene.addItem(wheel)
-                        self._tag_display_item(wheel, "wheel")
-                        self.trace_items.append(wheel)
-                        self.position_items.append(wheel)
-
-            for index in range(1, len(poses)):
-                towing_reference, towing_heading = poses[index - 1]
-                trailer_reference, trailer_heading = poses[index]
-                towing = geometry.units[index - 1]
-                trailer = geometry.units[index]
-                p1 = (towing_reference[0] - math.cos(towing_heading) * towing.rear_hitch_m,
-                      towing_reference[1] - math.sin(towing_heading) * towing.rear_hitch_m)
-                p2 = (trailer_reference[0] + math.cos(trailer_heading) * trailer.front_hitch_m,
-                      trailer_reference[1] + math.sin(trailer_heading) * trailer.front_hitch_m)
-                coupling = QPainterPath()
-                coupling.moveTo(p1[0] * scale, -p1[1] * scale)
-                coupling.lineTo(p2[0] * scale, -p2[1] * scale)
-                pen = QPen(QColor("#f2f4f5"))
-                pen.setCosmetic(True)
-                pen.setWidthF(1.5)
-                pen.setStyle(Qt.PenStyle.DashLine)
-                item = QGraphicsPathItem(coupling)
-                item.setPen(pen)
-                item.setZValue(63)
+        lead_trajectory = result.units[0]
+        for pose_index, position_name, wheel_override in positions:
+            poses = [
+                (trajectory.reference_points[pose_index], trajectory.headings_rad[pose_index])
+                for trajectory in result.units
+            ]
+            direction = motion_direction(
+                lead_trajectory.reference_points, lead_trajectory.headings_rad, pose_index
+            )
+            wheel_angles = wheel_override or result.front_wheel_angles_deg[pose_index]
+            for item, kind in combination_items(
+                geometry, poses, wheel_angles, scale, direction=direction,
+                tooltip=position_name,
+            ):
                 self.view.scene.addItem(item)
-                self._tag_display_item(item, "vehicle")
+                self._tag_display_item(item, kind)
                 self.trace_items.append(item)
                 self.position_items.append(item)
 
@@ -3715,13 +4446,101 @@ class MainWindow(QMainWindow):
             label.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
             label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
             bounds = label.boundingRect()
-            label.setPos(label_x - bounds.width() / 2, label_y - bounds.height() / 2)
+            # The label ignores zoom, so offset it in screen pixels, beside the body.
+            label.setTransform(QTransform.fromTranslate(-bounds.width() / 2, bounds.height() * 0.9))
+            label.setPos(label_x, label_y)
             label.setZValue(65)
             label.setToolTip(f"{self.active_path.name} · {label_text}")
             self.view.scene.addItem(label)
             self._tag_display_item(label, "vehicle")
             self.trace_items.append(label)
             self.position_items.append(label)
+        self._render_waypoint_pose(hidden=playback is not None)
+
+    # ---- Vehicle at the selected waypoint ------------------------------------------
+
+    def _waypoint_pose_indices(self) -> list[int]:
+        """Simulation pose index where the vehicle stands at each waypoint.
+
+        Waypoints are matched to the steer-axle path in route order. At a full
+        stop the path holds the same point twice; the later one is the pose the
+        vehicle sets off with, wheels already turned for the next leg.
+        """
+        result = self.simulation_result
+        key = (id(result), tuple(self.route_points), self.units_spin.value())
+        if self._waypoint_pose_cache and self._waypoint_pose_cache[0] == key:
+            return self._waypoint_pose_cache[1]
+        path_points = result.steer_axle_path if result is not None else []
+        scale = self.units_spin.value()
+        indices: list[int] = []
+        cursor = 0
+        last = len(path_points) - 1
+        for order, (x, y) in enumerate(self.route_points):
+            if last < 0:
+                break
+            if order == 0:
+                best = 0
+            elif order == len(self.route_points) - 1:
+                best = last
+            else:
+                target = (x / scale, y / scale)
+                distances = [math.dist(path_points[i], target) for i in range(cursor, last + 1)]
+                nearest = min(distances)
+                best = cursor + distances.index(nearest)
+                while best + 1 <= last and math.dist(path_points[best + 1], target) <= nearest + 1e-6:
+                    best += 1
+            indices.append(best)
+            cursor = best
+        self._waypoint_pose_cache = (key, indices)
+        return indices
+
+    def _render_waypoint_pose(self, *, hidden: bool = False) -> None:
+        if not hasattr(self, "waypoint_pose_items"):
+            return
+        for item in self.waypoint_pose_items:
+            if item.scene() is self.view.scene:
+                self.view.scene.removeItem(item)
+        self.waypoint_pose_items.clear()
+        index = getattr(self, "_focused_waypoint", None)
+        if hidden or index is None or not self._has_active_path() or not 0 <= index < len(self.route_points):
+            return
+        path = self.active_path
+        result = self.simulation_result
+        geometry = self.vehicle_geometries.get(path.vehicle_id)
+        name = f"Waypoint {index + 1}"
+        if result is not None and result.units and geometry is not None:
+            indices = self._waypoint_pose_indices()
+            if index >= len(indices):
+                return
+            pose_index = indices[index]
+            poses = [(unit.reference_points[pose_index], unit.headings_rad[pose_index]) for unit in result.units]
+            lead = result.units[0]
+            direction = motion_direction(lead.reference_points, lead.headings_rad, pose_index)
+            pairs = combination_items(
+                geometry, poses, result.front_wheel_angles_deg[pose_index], self.simulation_scale,
+                direction=direction, outline=SELECTED_POSE_COLOR, tooltip=name, z=66,
+            )
+            for item, kind in pairs:
+                self.view.scene.addItem(item)
+                self._tag_display_item(item, kind)
+                self.waypoint_pose_items.append(item)
+            return
+        if index == 0:
+            return  # The placed start vehicle is already drawn.
+        # Before the route has been driven: stand on the incoming segment.
+        (x0, y0), (x1, y1) = self.route_points[index - 1], self.route_points[index]
+        if math.hypot(x1 - x0, y1 - y0) < 1e-9:
+            return
+        reverse = index - 1 < len(path.reverse_segments) and path.reverse_segments[index - 1]
+        heading = math.degrees(math.atan2(y1 - y0, x1 - x0)) + (180.0 if reverse else 0.0)
+        steer = path.full_stops.get(index) or 0.0
+        _, size = self._vehicle_shape(path.vehicle_id, active=True)
+        for item in static_vehicle_items(
+            geometry, (x1, y1), heading, steer, self.units_spin.value(), rigid_size=size,
+            direction=-1.0 if reverse else 1.0, outline=SELECTED_POSE_COLOR,
+        ):
+            self.view.scene.addItem(item)
+            self.waypoint_pose_items.append(item)
 
     def _render_envelope(self, geometry: object) -> None:
         path = QPainterPath()

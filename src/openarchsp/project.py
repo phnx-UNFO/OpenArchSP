@@ -152,6 +152,9 @@ class Project:
     snapshot_frame: tuple[float, float, float, float] | None = None
     parking_lots: list = field(default_factory=list)
     envelope_templates: list = field(default_factory=list)
+    site: dict | None = None
+    boundary_handles: list[str] = field(default_factory=list)
+    hidden_handles: list[str] = field(default_factory=list)
 
 
 def save_project(target: Path, background: Path, project: Project) -> None:
@@ -173,6 +176,12 @@ def save_project(target: Path, background: Path, project: Project) -> None:
         manifest["snapshot_frame"] = [float(v) for v in project.snapshot_frame]
     if project.parking_lots:
         manifest["parking_lots"] = [lot.to_dict() for lot in project.parking_lots]
+    if project.site:
+        manifest["site"] = {k: str(v) for k, v in project.site.items()}
+    if project.boundary_handles:
+        manifest["boundary_handles"] = sorted(project.boundary_handles)
+    if project.hidden_handles:
+        manifest["hidden_handles"] = sorted(project.hidden_handles)
     if project.envelope_templates:
         manifest["envelope_templates"] = [t.to_dict() for t in project.envelope_templates]
     # Replace only after both members have been written successfully.
@@ -280,5 +289,15 @@ def load_project(source: Path, background: Path) -> Project:
         envelope_templates = [EnvelopeTemplate.from_dict(t) for t in raw_templates]
     except (KeyError, TypeError) as error:
         raise ValueError("Invalid parking lot.") from error
+    site = data.get("site")
+    if site is not None and (not isinstance(site, dict) or not all(isinstance(v, str) for v in site.values())):
+        raise ValueError("Invalid site location.")
+    handles = {}
+    for key in ("boundary_handles", "hidden_handles"):
+        value = data.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ValueError("Invalid underlay selection.")
+        handles[key] = value
     return Project(paths, data["active_id"], units, vehicles, geometries, display, clearance_layers,
-                   snapshot_frame, parking_lots, envelope_templates)
+                   snapshot_frame, parking_lots, envelope_templates, site,
+                   handles["boundary_handles"], handles["hidden_handles"])

@@ -116,6 +116,8 @@ def prepare_background(source: Path, directory: Path, progress: Callable[[str, i
     progress("Reading DXF geometry…", -1)
     document = read_dxf(base)
     shapes = []
+    # Each entity's own outline, by DXF handle, for picking and hiding lines.
+    entities: list[tuple[str, QPainterPath]] = []
     batch = QPainterPath()
     model = document.modelspace()
     total = len(model)
@@ -124,6 +126,7 @@ def prepare_background(source: Path, directory: Path, progress: Callable[[str, i
     for index, entity in enumerate(model, 1):
         shape = _entity_path(entity)
         if shape is not None:
+            entities.append((str(entity.dxf.handle), shape))
             batch.addPath(shape)
             rendered += 1
             if rendered % 128 == 0:
@@ -148,7 +151,33 @@ def prepare_background(source: Path, directory: Path, progress: Callable[[str, i
                     path.detailed = True
                 except ValueError as error:
                     warnings.append(f"{path.name}: {error}")
-    return document, project, shapes, rendered, warnings
+    return document, project, shapes, rendered, warnings, entities
+
+
+BACKGROUND_COLOR = "#89939e"
+
+
+def batch_paths(entities, hidden=frozenset()) -> list[QPainterPath]:
+    """Merge entity outlines into a few large paths, leaving out ``hidden`` handles."""
+    shapes, batch, count = [], QPainterPath(), 0
+    for handle, shape in entities:
+        if handle in hidden:
+            continue
+        batch.addPath(shape)
+        count += 1
+        if count % 128 == 0:
+            shapes.append(batch)
+            batch = QPainterPath()
+    if not batch.isEmpty():
+        shapes.append(batch)
+    return shapes
+
+
+def background_pen() -> QPen:
+    pen = QPen(QColor(BACKGROUND_COLOR))
+    pen.setCosmetic(True)
+    pen.setWidthF(0.0)
+    return pen
 
 
 def make_scene(shapes, parent) -> tuple[QGraphicsScene, QRectF]:

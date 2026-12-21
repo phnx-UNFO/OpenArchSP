@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import ezdxf
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 
 from openarchsp.app import MainWindow, WaypointItem
 from openarchsp.placement import END_WAYPOINT_COLOR, START_WAYPOINT_COLOR, STOP_WAYPOINT_COLOR
@@ -146,11 +146,16 @@ class PlacementEditorTests(unittest.TestCase):
     def test_ribbon_tabs_hold_the_tools(self):
         w = self.window
         names = [w.ribbon.tabText(i) for i in range(w.ribbon.count())]
-        self.assertEqual(names, ["Configuration", "Path", "Parking", "Visualisation", "Export"])
+        self.assertEqual(names, ["Project setup", "Configuration", "Path", "Parking", "Visualisation", "Export"])
         self.assertEqual(w.editor_toolbars, [w.editor_toolbars[0]])
         tabs = {name: w.ribbon_actions(name) for name in w.ribbon_tabs}
-        self.assertIn(w.open_action, tabs["Configuration"])
-        self.assertIn(w.project_action, tabs["Configuration"])
+        self.assertNotIn(w.open_action, tabs["Configuration"])
+        self.assertNotIn(w.project_action, tabs["Configuration"])
+        for action in (w.location_action, w.boundaries_action, w.cleanup_action, w.reveal_hidden_action):
+            self.assertIn(action, tabs["Project setup"])
+        for action in (w.vehicle_library_action, w.edit_geometry_action, w.pin_steering_action):
+            self.assertIn(action, tabs["Configuration"])
+        self.assertEqual(w.edit_geometry_action.text(), "Edit template")
         self.assertIn(w.draw_action, tabs["Path"])
         self.assertIn(w.copy_path_action, tabs["Path"])
         self.assertIn(w.calculate_action, tabs["Path"])
@@ -421,8 +426,18 @@ class PlacementEditorTests(unittest.TestCase):
         w._waypoint_steering_changed(-15.0, False)
         self.settle()
         frames = w._playback_timeline()
-        held = [f for f in frames if f[1] is not None]
-        self.assertTrue(held, "a full stop adds frames that turn the wheels in place")
+        # Wheels turn in place while the vehicle stands at the stop.
+        stop_pose = w._waypoint_pose_indices()[2]
+        standing = [f for f in frames if abs(f[0] - (stop_pose - 1)) < 1e-9 or abs(f[0] - stop_pose) < 1e-9]
+        self.assertGreater(len({round(f[1][0], 3) for f in standing}), 5)
+        # Between frames the wheels never jump.
+        steps = [abs(b[1][0] - a[1][0]) for a, b in zip(frames, frames[1:])]
+        self.assertLess(max(steps), 3.0)
+        marks = w._playback_marks()
+        self.assertEqual([m.kind for m in marks], ["start", "through", "stop", "end"])
+        w._playback_scale_seek(marks[2].frame)
+        self.assertEqual(w._playback_position, marks[2].frame)
+        self.assertEqual(w.playback_scale.position, marks[2].frame)
 
     def test_copy_path_duplicates_the_active_path(self):
         w = self.window
@@ -499,6 +514,71 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertEqual(w.envelope_templates, [])
         w.load_drawing(str(project))
         self.assertEqual(w.envelope_templates[0].centre, (10.0, 10.0))
+
+    def test_location_is_saved_with_the_project(self):
+        from openarchsp.project_setup import LocationDialog
+        w = self.window
+        site = {"country": "Australia", "street": "21 Winifred Avenue", "locality": "Caringbah",
+                "region": "NSW", "postcode": "2229", "lot": ""}
+        with patch.object(LocationDialog, "exec", return_value=QDialog.DialogCode.Accepted), \
+                patch.object(LocationDialog, "site", return_value=site):
+            w.location_action.trigger()
+        self.assertEqual(w.site, site)
+        self.assertIn("Caringbah NSW 2229", w._site_report_lines())
+        w.undo_action.trigger()
+        self.assertIsNone(w.site)
+        w.redo_action.trigger()
+        project = self.folder / "site.oasp"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
+            self.assertTrue(w.save_editable_project())
+        w.load_drawing(str(project))
+        self.assertEqual(w.site, site)
+
+    def test_boundaries_and_cleanup_pick_underlay_lines(self):
+        from PySide6.QtCore import QRectF
+        w = self.window
+        handle = w.background_entities[0][0]
+        w.boundaries_action.trigger()
+        self.assertTrue(w.view.pick_mode)
+        w.view.resetTransform()
+        w._picked_at(20.0, -20.0)          # on the drawing's diagonal line (scene y is down)
+        self.assertEqual(w._pick_selection, {handle})
+        w.accept_pick_tool()
+        self.assertEqual(w.boundary_handles, {handle})
+        red = [i for i in w.underlay_items if i.pen().color().name() == "#e24a4a"]
+        self.assertTrue(red and red[0].pen().widthF() == 2.0)
+        w.cleanup_action.trigger()
+        w._picked_in(QRectF(-1, -41, 42, 42))
+        w.accept_pick_tool()
+        self.assertEqual(w.hidden_handles, {handle})
+        self.assertTrue(w.reveal_hidden_action.isVisible() or not w.isVisible())
+        self.assertFalse(any(not item.path().isEmpty() for item in w.background_items))
+        w.undo_action.trigger()
+        self.assertEqual(w.hidden_handles, set())
+        self.assertTrue(w.background_items)
+
+    def test_template_saves_to_the_vehicle_library(self):
+        w = self.window
+        geometry = w.vehicle_geometries["service-vehicle-8-8"]
+        w.vehicle_combo.setCurrentIndex(w.vehicle_combo.findData("service-vehicle-8-8"))
+        vehicle_id = w._save_template_to_library("My service truck", geometry)
+        self.assertIn(vehicle_id, w.vehicle_definitions)
+        self.assertGreaterEqual(w.vehicle_combo.findData(vehicle_id), 0)
+        from openarchsp.project_setup import VehicleLibraryDialog
+        dialog = VehicleLibraryDialog(w, w.vehicle_definitions, w.vehicle_geometries)
+        self.assertEqual(dialog.table.rowCount(), len(w.vehicle_definitions))
+        dialog.table.selectRow(dialog.ids.index(vehicle_id))
+        dialog._use()
+        self.assertEqual(dialog.chosen_id, vehicle_id)
+
+    def test_pinning_fixes_the_steering_controls_on_the_sidebar(self):
+        from PySide6.QtWidgets import QDockWidget
+        w = self.window
+        w.pin_steering_action.setChecked(True)
+        self.assertFalse(w.steering_dock.isFloating())
+        self.assertEqual(w.steering_dock.features(), QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        w.pin_steering_action.setChecked(False)
+        self.assertTrue(w.steering_dock.isFloating())
 
     def test_light_mode_recolours_the_interface_and_drawing(self):
         from openarchsp import theme

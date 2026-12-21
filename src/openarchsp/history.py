@@ -35,6 +35,9 @@ class EditorState:
     snapshot_frame: tuple | None = None
     parking: tuple = ()
     templates: tuple = ()
+    site: tuple | None = None
+    boundaries: frozenset = frozenset()
+    hidden: frozenset = frozenset()
 
 
 class EditCommand(QUndoCommand):

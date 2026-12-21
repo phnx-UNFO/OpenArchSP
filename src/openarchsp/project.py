@@ -12,7 +12,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openarchsp.vehicle_kinematics import (
-    CombinationGeometry, SimulationResult, lead_in_route, simulate_combination
+    CombinationGeometry, SimulationResult, lead_in_route, simulate_route
 )
 from openarchsp.vehicles import VehicleDefinition
 from openarchsp.swept_path import swept_footprint
@@ -54,19 +54,58 @@ class SweptPathDocument:
     # Road-wheel angle set while stopped at the last waypoint; ``None`` keeps
     # the angle the vehicle arrives with.
     end_steer_deg: float | None = None
+    # Intermediate waypoints where the vehicle comes to a full stop, mapped to
+    # the road-wheel angle set while stopped there (``None`` keeps the angle it
+    # arrives with). The gear can only change at a full stop.
+    full_stops: dict[int, float | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class PathPose:
-    """Start and end vehicle state passed to the simulation."""
+    """Start, stop and end vehicle state passed to the simulation."""
 
     start_heading_deg: float | None = None
     start_steer_deg: float = 0.0
     end_steer_deg: float | None = None
+    full_stops: tuple[tuple[int, float | None], ...] = ()
 
     @classmethod
     def of(cls, path: "SweptPathDocument") -> "PathPose":
-        return cls(path.start_heading_deg, path.start_steer_deg, path.end_steer_deg)
+        return cls(path.start_heading_deg, path.start_steer_deg, path.end_steer_deg,
+                   tuple(sorted(path.full_stops.items())))
+
+
+def is_stop(path: "SweptPathDocument", index: int) -> bool:
+    """The start, the end and any full-stop waypoint halt the vehicle."""
+    return index == 0 or index == len(path.points) - 1 or index in path.full_stops
+
+
+def enforce_gears(path: "SweptPathDocument") -> None:
+    """Keep the gear unchanged through waypoints that are driven through."""
+    count = len(path.points)
+    path.full_stops = {i: v for i, v in path.full_stops.items() if 0 < i < count - 1}
+    segments = path.reverse_segments
+    del segments[max(0, count - 1):]
+    while len(segments) < max(0, count - 1):
+        segments.append(segments[-1] if segments else False)
+    for index in range(1, len(segments)):
+        if index not in path.full_stops:
+            segments[index] = segments[index - 1]
+
+
+def shift_stops_for_insert(stops: dict[int, float | None], index: int) -> dict[int, float | None]:
+    """Renumber stops after a waypoint is inserted at ``index``."""
+    return {key + 1 if key >= index else key: value for key, value in stops.items()}
+
+
+def shift_stops_for_delete(stops: dict[int, float | None], removed: set[int]) -> dict[int, float | None]:
+    """Renumber stops after the ``removed`` waypoints are deleted."""
+    kept: dict[int, float | None] = {}
+    for key, value in stops.items():
+        if key in removed:
+            continue
+        kept[key - sum(1 for gone in removed if gone < key)] = value
+    return kept
 
 
 def calculate_path(route, geometry, settings: PathSettings, units: float, fast: bool,
@@ -82,7 +121,7 @@ def calculate_path(route, geometry, settings: PathSettings, units: float, fast: 
         )
         return None, swept_footprint(route, settings.length * units, settings.width * units,
                                      max(0.25 * units, 1e-6))
-    result = simulate_combination(
+    result = simulate_route(
         [(x / units, y / units) for x, y in route],
         replace(geometry, max_steer_deg=settings.steering_limit),
         corner_radius_m=settings.corner_radius, spacing_m=2.0 if fast else 0.25,
@@ -93,6 +132,8 @@ def calculate_path(route, geometry, settings: PathSettings, units: float, fast: 
         integration_step_s=0.32 if fast else 0.05, envelope_pose_stride=4 if fast else 1,
         start_heading_rad=heading, start_steer_deg=pose.start_steer_deg,
         end_steer_deg=pose.end_steer_deg,
+        stop_indices=[index for index, _steer in pose.full_stops],
+        stop_steer_deg=dict(pose.full_stops),
     )
     return result, scale_geometry(result.envelope, xfact=units, yfact=units, origin=(0, 0))
 
@@ -116,7 +157,8 @@ def save_project(target: Path, background: Path, project: Project) -> None:
                           reverse_segments=path.reverse_segments, stations=path.vehicle_stations,
                           settings=asdict(path.settings), clearance_summary=path.clearance_summary,
                           start_heading_deg=path.start_heading_deg,
-                          start_steer_deg=path.start_steer_deg, end_steer_deg=path.end_steer_deg))
+                          start_steer_deg=path.start_steer_deg, end_steer_deg=path.end_steer_deg,
+                          full_stops=[[index, steer] for index, steer in sorted(path.full_stops.items())]))
     used = {path.vehicle_id for path in project.paths}
     manifest = dict(version=1, paths=paths, active_id=project.active_id, units=project.units,
                     vehicles=[project.vehicles[key].to_dict() for key in sorted(used)],
@@ -174,6 +216,20 @@ def load_project(source: Path, background: Path) -> Project:
             end_steer = None if end_steer is None else float(end_steer)
             if not all(math.isfinite(v) for v in (start_steer, end_steer or 0.0, start_heading or 0.0)):
                 raise ValueError("Invalid swept path start or end pose.")
+            full_stops: dict[int, float | None] = {}
+            if "full_stops" in entry:
+                for item in entry["full_stops"]:
+                    index, steer = int(item[0]), item[1]
+                    steer = None if steer is None else float(steer)
+                    if not 0 < index < len(points) - 1 or (steer is not None and not math.isfinite(steer)):
+                        raise ValueError("Invalid swept path full stop.")
+                    full_stops[index] = steer
+            else:
+                # Older projects: a gear change at a waypoint is a full stop there.
+                full_stops = {
+                    index: None for index in range(1, len(reverse_segments))
+                    if reverse_segments[index] != reverse_segments[index - 1]
+                }
             for key in ("id", "name", "color"):
                 if not isinstance(entry[key], str) or not entry[key]:
                     raise ValueError("Invalid swept path details.")
@@ -183,7 +239,8 @@ def load_project(source: Path, background: Path) -> Project:
                                            settings=settings, simulation_scale=units,
                                            clearance_summary=entry.get("clearance_summary"),
                                            start_heading_deg=start_heading,
-                                           start_steer_deg=start_steer, end_steer_deg=end_steer))
+                                           start_steer_deg=start_steer, end_steer_deg=end_steer,
+                                           full_stops=full_stops))
         ids = {path.id for path in paths}
         if len(ids) != len(paths) or data["active_id"] not in ids:
             raise ValueError("Invalid project path selection.")

@@ -67,8 +67,10 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QStackedWidget,
+    QTabWidget,
     QToolButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSplitter,
     QTableWidget,
@@ -86,15 +88,17 @@ from openarchsp.analysis import check_envelope_clearance, modelspace_layers
 from openarchsp.history import EditCommand, EditorState, PathState, undoable
 from openarchsp.drawing import make_scene, prepare_background, read_dxf
 from openarchsp.project import (
-    PathPose, PathSettings, Project, SweptPathDocument, calculate_path, save_project
+    PathPose, PathSettings, Project, SweptPathDocument, calculate_path, enforce_gears, is_stop,
+    save_project, shift_stops_for_delete, shift_stops_for_insert,
 )
 from openarchsp.placement import (
     END_WAYPOINT_COLOR,
     START_WAYPOINT_COLOR,
     CollapsibleSection,
-    EndWaypointPanel,
+    STOP_WAYPOINT_COLOR,
     ProtractorItem,
-    StartWaypointPanel,
+    SteeringControlsPanel,
+    WaypointSteering,
     static_vehicle_items,
     vehicle_reach,
     wrap_degrees,
@@ -853,7 +857,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.pages)
         self.start_screen.openRequested.connect(self.open_dxf)
         self.start_screen.returnRequested.connect(self._show_editor)
-        self._editor_dock_state = (True, True)
+        self._editor_dock_state = (True, True, True)
         self.view.worldClicked.connect(self.add_route_point)
         self.view.positionClicked.connect(self.add_vehicle_station)
         self.view.worldMoved.connect(self.update_hover_point)
@@ -863,22 +867,11 @@ class MainWindow(QMainWindow):
         self.view.placementMoved.connect(self._placement_moved)
         self.view.placementClicked.connect(self._placement_clicked)
         self.view.placementCancelled.connect(self.cancel_vehicle_placement)
-        self.view.viewChanged.connect(self._position_waypoint_panels)
         self.view.scene.selectionChanged.connect(self._waypoint_selection_changed)
-        self.start_panel = StartWaypointPanel(self.view.viewport())
-        self.start_panel.steeringChanged.connect(self._start_steering_changed)
-        self.start_panel.headingChanged.connect(lambda value: self._start_heading_changed(value, False))
-        self.start_panel.closed.connect(self._waypoint_panel_closed)
-        self.end_panel = EndWaypointPanel(
-            self.view.viewport(), action_icon("direction-forward"), action_icon("direction-reverse")
-        )
-        self.end_panel.gearChanged.connect(self._end_gear_changed)
-        self.end_panel.steeringChanged.connect(self._end_steering_changed)
-        self.end_panel.steeringReset.connect(self._end_steering_reset)
-        self.end_panel.closed.connect(self._waypoint_panel_closed)
 
         self._build_vehicle_panel()
         self._build_display_panel()
+        self._build_steering_dock()
         self._build_actions()
         self.vehicle_combo.currentIndexChanged.connect(self._vehicle_selected)
         self.length_spin.valueChanged.connect(self._vehicle_dimensions_changed)
@@ -907,14 +900,14 @@ class MainWindow(QMainWindow):
     def _show_start_screen(self):
         if self.pages.currentWidget() == self.view:
             self._editor_dock_state = tuple(
-                not dock.isHidden() for dock in (self.vehicle_dock, self.display_dock)
+                not dock.isHidden() for dock in (self.vehicle_dock, self.display_dock, self.steering_dock)
             )
             self.cancel_vehicle_placement()
             if self.view.drawing_mode or self.view.position_mode:
                 self.finish_route()
         self.pages.setCurrentWidget(self.start_screen)
         self.start_screen.return_button.setVisible(self.document is not None)
-        for dock in (self.vehicle_dock, self.display_dock):
+        for dock in (self.vehicle_dock, self.display_dock, self.steering_dock):
             dock.hide()
             dock.toggleViewAction().setEnabled(False)
         for toolbar in self.editor_toolbars:
@@ -927,9 +920,12 @@ class MainWindow(QMainWindow):
         if self.document is None:
             return
         self.pages.setCurrentWidget(self.view)
-        for dock, visible in zip((self.vehicle_dock, self.display_dock), self._editor_dock_state):
+        for dock, visible in zip((self.vehicle_dock, self.display_dock, self.steering_dock),
+                                 self._editor_dock_state):
             dock.setVisible(visible)
             dock.toggleViewAction().setEnabled(True)
+        if self.steering_dock.isVisible():
+            QTimer.singleShot(0, self._show_steering_dock)
         for toolbar in self.editor_toolbars:
             toolbar.show()
         self.edit_menu.setEnabled(True)
@@ -1606,74 +1602,17 @@ class MainWindow(QMainWindow):
         self.reverse_action.toggled.connect(self._direction_toggled)
         vehicle_menu.addAction(self.reverse_action)
 
-        toolbar = QToolBar("Path")
-        toolbar.setMovable(False)
-        toolbar.setIconSize(QSize(22, 22))
-        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-        self.addToolBar(toolbar)
-        self.editor_toolbars = [toolbar]
-        self.open_action.setIconText("Open")
-        toolbar.addAction(self.open_action)
-        toolbar.addAction(self.project_action)
-        toolbar.addSeparator()
-
-        # Vehicle section: design vehicle to place, then the place tool.
-        self.ribbon_vehicle_combo = QComboBox()
-        self.ribbon_vehicle_combo.setModel(self.vehicle_combo.model())
-        self.ribbon_vehicle_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.ribbon_vehicle_combo.setMinimumContentsLength(11)
-        self.ribbon_vehicle_combo.setAccessibleName("Design vehicle")
-        self.ribbon_vehicle_combo.setToolTip(
-            "Design vehicle to place. Changing it also changes an empty active path."
-        )
-        self.ribbon_vehicle_combo.setCurrentIndex(self.vehicle_combo.currentIndex())
-        self.ribbon_vehicle_combo.activated.connect(self._ribbon_vehicle_chosen)
-        toolbar.addWidget(self.ribbon_vehicle_combo)
-        self.place_vehicle_action = QAction(action_icon("place-vehicle"), "Place vehicle", self)
-        self.place_vehicle_action.setCheckable(True)
-        self.place_vehicle_action.setEnabled(False)
-        self.place_vehicle_action.setToolTip(
-            "Click to place the design vehicle, move the pointer to turn it, click again to fix the start"
-        )
-        self.place_vehicle_action.triggered.connect(self._place_vehicle_triggered)
-        toolbar.addAction(self.place_vehicle_action)
-        toolbar.addSeparator()
-
-        self.path_combo = QComboBox()
-        self.path_combo.setMinimumContentsLength(12)
-        self.path_combo.setAccessibleName("Active swept path")
-        self.path_combo.setToolTip("Active swept path")
-        self._refresh_path_picker()
-        self.path_combo.currentIndexChanged.connect(self._path_selection_changed)
-        toolbar.addWidget(self.path_combo)
-        new_path_action = QAction(action_icon("add"), "New path", self)
-        new_path_action.triggered.connect(self.new_swept_path)
-        toolbar.addAction(new_path_action)
-        rename_path_action = QAction(action_icon("rename"), "Rename", self)
-        rename_path_action.triggered.connect(self.rename_swept_path)
-        toolbar.addAction(rename_path_action)
-        remove_path_action = QAction(action_icon("remove"), "Remove", self)
-        remove_path_action.triggered.connect(self.remove_swept_path)
-        toolbar.addAction(remove_path_action)
-        toolbar.addSeparator()
-        toolbar.addAction(self.reverse_action)
-        toolbar.addSeparator()
-
         self.draw_action = QAction("Draw reference path", self)
         self.draw_action.setIcon(action_icon("draw-path"))
         self.draw_action.setCheckable(True)
         self.draw_action.setEnabled(False)
         self.draw_action.triggered.connect(self.set_drawing_mode)
-        toolbar.addAction(self.draw_action)
 
         self.finish_action = QAction("Finish path", self)
         self.finish_action.setIcon(action_icon("finish-path"))
         self.finish_action.setShortcut(QKeySequence("Return"))
         self.finish_action.setEnabled(False)
         self.finish_action.triggered.connect(self.finish_route)
-        toolbar.addAction(self.finish_action)
 
         edit_menu = QMenu("&Edit", self)
         self.edit_menu = edit_menu
@@ -1686,52 +1625,187 @@ class MainWindow(QMainWindow):
         self.redo_action.setShortcuts(QKeySequence.keyBindings(QKeySequence.StandardKey.Redo))
         for action in (self.undo_action, self.redo_action):
             edit_menu.addAction(action)
-            toolbar.addAction(action)
         self.undo_action.setIconText("Undo")
         self.redo_action.setIconText("Redo")
         remove_point = edit_menu.addAction("Remove last waypoint")
         remove_point.setShortcut(QKeySequence("Backspace"))
         remove_point.triggered.connect(self.undo_route_point)
 
-        clear_action = QAction("Clear path", self)
-        clear_action.setIcon(action_icon("clear-path"))
+        clear_action = QAction(action_icon("clear-path"), "Clear path", self)
         clear_action.triggered.connect(self.clear_route)
-        toolbar.addAction(clear_action)
-        insert_action = QAction("Insert waypoint", self)
+        insert_action = QAction(action_icon("insert-waypoint"), "Insert waypoint", self)
         insert_action.triggered.connect(self.arm_waypoint_insert)
-        toolbar.addAction(insert_action)
-        delete_waypoints_action = QAction("Delete selected waypoints", self)
+        delete_waypoints_action = QAction(action_icon("delete-waypoint"), "Delete selected waypoints", self)
+        delete_waypoints_action.setIconText("Delete waypoints")
         delete_waypoints_action.setShortcut(QKeySequence.StandardKey.Delete)
         delete_waypoints_action.triggered.connect(self.delete_selected_waypoints)
-        toolbar.addAction(delete_waypoints_action)
-
+        self.calculate_action.setIcon(action_icon("calculate"))
         self.calculate_action.setIconText("Calculate")
         self.export_action.setIconText("Paths DXF")
         self.save_copy_action.setIconText("Drawing DXF")
-        toolbar.addAction(self.calculate_action)
-        toolbar.addSeparator()
-        toolbar.addAction(self.export_action)
-        toolbar.addAction(self.save_copy_action)
-        toolbar.addSeparator()
+        self.report_action.setIcon(action_icon("report"))
+        self.report_action.setIconText("Analysis report")
+        self.project_as_action.setIcon(action_icon("save-as"))
+        self.project_as_action.setIconText("Save as")
         fit_action.setIconText("Fit view")
-        toolbar.addAction(fit_action)
-        self.calculate_action.setIcon(action_icon("calculate"))
-        document_toolbar = QToolBar("File and view")
-        document_toolbar.setMovable(False)
-        document_toolbar.setIconSize(QSize(22, 22))
-        document_toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-        self.insertToolBar(toolbar, document_toolbar)
-        self.insertToolBarBreak(toolbar)
-        self.editor_toolbars.insert(0, document_toolbar)
-        for action in (self.open_action, self.project_action, self.export_action, self.save_copy_action, fit_action):
-            toolbar.removeAction(action)
-            document_toolbar.addAction(action)
-        # Remove separators left at the ends after moving file commands to their own row.
-        for action in list(toolbar.actions()):
-            if action.isSeparator() and (
-                action == toolbar.actions()[0] or action == toolbar.actions()[-1]
-            ):
-                toolbar.removeAction(action)
+        self.fit_action = fit_action
+
+        # One ribbon: a tab per stage of the study, each a row of tool groups.
+        ribbon_bar = QToolBar("Ribbon")
+        ribbon_bar.setObjectName("ribbonBar")
+        ribbon_bar.setMovable(False)
+        ribbon_bar.setFloatable(False)
+        ribbon_bar.setStyleSheet("#ribbonBar { padding: 0; spacing: 0; }")
+        self.addToolBar(ribbon_bar)
+        self.editor_toolbars = [ribbon_bar]
+        self.ribbon = QTabWidget()
+        self.ribbon.setObjectName("ribbon")
+        self.ribbon.setDocumentMode(True)
+        self.ribbon.setStyleSheet(
+            "#ribbon::pane { border: 0; border-top: 1px solid #111315; }"
+            "#ribbon > QTabBar::tab { padding: 6px 16px; }"
+        )
+        self.ribbon.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.ribbon.tabBar().setDrawBase(False)
+        ribbon_bar.addWidget(self.ribbon)
+        self.ribbon_tabs: dict[str, QToolBar] = {}
+
+        def ribbon_tab(name: str) -> QToolBar:
+            page = QToolBar(name)
+            page.setMovable(False)
+            page.setIconSize(QSize(22, 22))
+            page.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            self.ribbon.addTab(page, name)
+            self.ribbon_tabs[name] = page
+            return page
+
+        def panel_action(dock: QDockWidget, icon: str, text: str) -> QAction:
+            action = dock.toggleViewAction()
+            action.setIcon(action_icon(icon))
+            action.setIconText(text)
+            return action
+
+        # Undo and redo stay on every tab.
+        quick = QToolBar("Quick access")
+        quick.setIconSize(QSize(18, 18))
+        quick.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        quick.setStyleSheet("QToolBar { padding: 0 4px; border: 0; }")
+        quick.addAction(self.undo_action)
+        quick.addAction(self.redo_action)
+        self.ribbon.setCornerWidget(quick, Qt.Corner.TopRightCorner)
+
+        # Configuration: the file, the drawing scale and the design vehicles.
+        configuration = ribbon_tab("Configuration")
+        self.open_action.setIconText("Open")
+        configuration.addAction(self.open_action)
+        configuration.addAction(self.project_action)
+        configuration.addAction(self.project_as_action)
+        configuration.addSeparator()
+        self.edit_geometry_action = QAction(action_icon("geometry"), "Edit geometry", self)
+        self.edit_geometry_action.triggered.connect(self.edit_vehicle_geometry)
+        configuration.addAction(self.edit_geometry_action)
+        self.save_vehicle_action = QAction(action_icon("project"), "Save custom vehicle", self)
+        self.save_vehicle_action.setIconText("Save vehicle")
+        self.save_vehicle_action.triggered.connect(self.save_custom_vehicle)
+        configuration.addAction(self.save_vehicle_action)
+        self.minimum_radius_action = QAction(action_icon("radius"), "Use minimum steer-axle radius", self)
+        self.minimum_radius_action.setIconText("Minimum radius")
+        self.minimum_radius_action.triggered.connect(self._use_minimum_turn_radius)
+        configuration.addAction(self.minimum_radius_action)
+        configuration.addSeparator()
+        configuration.addAction(panel_action(self.vehicle_dock, "panel", "Parameters"))
+
+        # Path: place the vehicle, manage paths, draw and edit waypoints, steering.
+        path_tab = ribbon_tab("Path")
+        self.ribbon_vehicle_combo = QComboBox()
+        self.ribbon_vehicle_combo.setModel(self.vehicle_combo.model())
+        self.ribbon_vehicle_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.ribbon_vehicle_combo.setMinimumContentsLength(11)
+        self.ribbon_vehicle_combo.setAccessibleName("Design vehicle")
+        self.ribbon_vehicle_combo.setToolTip(
+            "Design vehicle to place. Changing it also changes an empty active path."
+        )
+        self.ribbon_vehicle_combo.setCurrentIndex(self.vehicle_combo.currentIndex())
+        self.ribbon_vehicle_combo.activated.connect(self._ribbon_vehicle_chosen)
+        path_tab.addWidget(self.ribbon_vehicle_combo)
+        self.place_vehicle_action = QAction(action_icon("place-vehicle"), "Place vehicle", self)
+        self.place_vehicle_action.setCheckable(True)
+        self.place_vehicle_action.setEnabled(False)
+        self.place_vehicle_action.setToolTip(
+            "Click to place the design vehicle, move the pointer to turn it, click again to fix the start"
+        )
+        self.place_vehicle_action.triggered.connect(self._place_vehicle_triggered)
+        path_tab.addAction(self.place_vehicle_action)
+        path_tab.addSeparator()
+
+        self.path_combo = QComboBox()
+        self.path_combo.setMinimumContentsLength(12)
+        self.path_combo.setAccessibleName("Active swept path")
+        self.path_combo.setToolTip("Active swept path")
+        self._refresh_path_picker()
+        self.path_combo.currentIndexChanged.connect(self._path_selection_changed)
+        path_tab.addWidget(self.path_combo)
+        new_path_action = QAction(action_icon("add"), "New path", self)
+        new_path_action.triggered.connect(self.new_swept_path)
+        path_tab.addAction(new_path_action)
+        rename_path_action = QAction(action_icon("rename"), "Rename", self)
+        rename_path_action.triggered.connect(self.rename_swept_path)
+        path_tab.addAction(rename_path_action)
+        remove_path_action = QAction(action_icon("remove"), "Remove", self)
+        remove_path_action.triggered.connect(self.remove_swept_path)
+        path_tab.addAction(remove_path_action)
+        path_tab.addSeparator()
+        path_tab.addAction(self.reverse_action)
+        path_tab.addAction(self.draw_action)
+        path_tab.addAction(self.finish_action)
+        path_tab.addAction(insert_action)
+        path_tab.addAction(delete_waypoints_action)
+        path_tab.addAction(clear_action)
+        path_tab.addSeparator()
+        path_tab.addAction(panel_action(self.steering_dock, "steering", "Steering controls"))
+        path_tab.addAction(self.calculate_action)
+
+        # Parking: reserved for parking-layout tools.
+        parking = ribbon_tab("Parking")
+        parking_note = QLabel("  Parking layout tools will be added here.")
+        parking_note.setStyleSheet("color: #838c92; padding: 18px 8px;")
+        parking.addWidget(parking_note)
+
+        # Visualisation: the view, what is drawn, playback and clearance.
+        visualisation = ribbon_tab("Visualisation")
+        visualisation.addAction(fit_action)
+        visualisation.addSeparator()
+        for checkbox, icon, text in (
+            (self.outside_visible, "envelope", "Envelope"),
+            (self.vehicle_visible, "layer", "Vehicle"),
+            (self.wheels_visible, "wheels", "Wheels"),
+            (self.show_start_position, "start-position", "Start position"),
+            (self.show_end_position, "end-position", "End position"),
+        ):
+            visualisation.addAction(self._mirror_checkbox(checkbox, icon, text))
+        visualisation.addSeparator()
+        self.place_station_action = QAction(action_icon("positions"), "Place vehicle on route", self)
+        self.place_station_action.setIconText("Vehicle on route")
+        self.place_station_action.triggered.connect(self._begin_vehicle_station_mode)
+        visualisation.addAction(self.place_station_action)
+        self.play_action = QAction(action_icon("play"), "Play route", self)
+        self.play_action.triggered.connect(self._toggle_playback)
+        visualisation.addAction(self.play_action)
+        self.clearance_action = QAction(action_icon("clearance"), "Check clearance", self)
+        self.clearance_action.setToolTip("Check the swept envelope against the site layers ticked in the Display panel")
+        self.clearance_action.triggered.connect(self.check_clearance)
+        visualisation.addAction(self.clearance_action)
+        visualisation.addSeparator()
+        visualisation.addAction(panel_action(self.display_dock, "panel", "Display panel"))
+
+        # Export: drawings and the analysis report.
+        export = ribbon_tab("Export")
+        export.addAction(self.export_action)
+        export.addAction(self.save_copy_action)
+        export.addAction(self.report_action)
+        self.ribbon.setCurrentWidget(path_tab)
 
         help_menu = self.menuBar().addMenu("&Help")
         self.update_action = help_menu.addAction("Check for Updates…")
@@ -1745,6 +1819,16 @@ class MainWindow(QMainWindow):
         help_menu.addAction(self.auto_update_action)
         start_action = help_menu.addAction("Getting started")
         start_action.triggered.connect(self._show_start_screen)
+
+    def _mirror_checkbox(self, checkbox: QCheckBox, icon: str, text: str) -> QAction:
+        """A ribbon toggle that stays in step with a Display panel checkbox."""
+        action = QAction(action_icon(icon), checkbox.text(), self)
+        action.setIconText(text)
+        action.setCheckable(True)
+        action.setChecked(checkbox.isChecked())
+        action.toggled.connect(checkbox.setChecked)
+        checkbox.toggled.connect(action.setChecked)
+        return action
 
     def open_dxf(self) -> None:
         filename, _ = QFileDialog.getOpenFileName(
@@ -1779,8 +1863,7 @@ class MainWindow(QMainWindow):
         self._preview_generation += 1
         previous_scene = self.view.scene
         self.cancel_vehicle_placement()
-        self.start_panel.hide()
-        self.end_panel.hide()
+        self.steering_panel.show_empty()
         self._focused_waypoint = None
         self.view.setScene(scene)
         self.view.scene = scene
@@ -1875,6 +1958,7 @@ class MainWindow(QMainWindow):
                 tuple(p.vehicle_stations),
                 self._settings() if p.id == self.active_path_id else p.settings,
                 p.start_heading_deg, p.start_steer_deg, p.end_steer_deg,
+                tuple(sorted(p.full_stops.items())),
             ) for p in self.swept_paths),
             self.active_path_id, self.units_spin.value(),
             dict(self.vehicle_definitions), dict(self.vehicle_geometries),
@@ -1919,7 +2003,8 @@ class MainWindow(QMainWindow):
                               simulation_scale=state.units, vehicle_stations=list(p.stations),
                               settings=p.settings, start_heading_deg=p.start_heading_deg,
                               start_steer_deg=p.start_steer_deg,
-                              end_steer_deg=p.end_steer_deg) for p in state.paths
+                              end_steer_deg=p.end_steer_deg,
+                              full_stops=dict(p.full_stops)) for p in state.paths
         ]
         for index, restored in enumerate(self.swept_paths):
             previous = previous_paths.get(restored.id)
@@ -2503,61 +2588,93 @@ class MainWindow(QMainWindow):
         self._focused_waypoint = selected[0].index if len(selected) == 1 else None
         self._update_waypoint_focus()
 
+    def _build_steering_dock(self) -> None:
+        self.steering_panel = SteeringControlsPanel(
+            action_icon("direction-forward"), action_icon("direction-reverse")
+        )
+        self.steering_panel.fullStopToggled.connect(self._full_stop_toggled)
+        self.steering_panel.gearChanged.connect(self._waypoint_gear_changed)
+        self.steering_panel.steeringChanged.connect(self._waypoint_steering_changed)
+        self.steering_panel.steeringReset.connect(self._waypoint_steering_reset)
+        self.steering_panel.headingChanged.connect(lambda value: self._start_heading_changed(value, False))
+        dock = QDockWidget("Steering controls", self)
+        dock.setObjectName("steeringControlsDock")
+        dock.setWidget(self.steering_panel)
+        dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable
+            | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+            | QDockWidget.DockWidgetFeature.DockWidgetClosable
+        )
+        dock.setToolTip("Drag the title bar to move it · drop it on the right-hand column to dock it there")
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        # Starts floating over the drawing; drag it onto the right column to dock it.
+        dock.setFloating(True)
+        dock.resize(330, 330)
+        self.steering_dock = dock
+        self._steering_dock_placed = False
+
+    def _show_steering_dock(self) -> None:
+        dock = self.steering_dock
+        if dock.isFloating() and not self._steering_dock_placed and self.isVisible():
+            corner = self.view.mapToGlobal(self.view.rect().topRight())
+            dock.move(corner.x() - dock.width() - 24, corner.y() + 24)
+            self._steering_dock_placed = True
+        if not dock.isVisible() and self.pages.currentWidget() is self.view:
+            dock.show()
+        dock.raise_()
+
+    def _driven_steer_at(self, index: int) -> float | None:
+        """Road-wheel angle the simulation has when passing waypoint ``index``."""
+        result = self.simulation_result
+        if result is None or not result.steer_axle_path or not 0 <= index < len(self.route_points):
+            return None
+        if index == len(self.route_points) - 1:
+            return result.steering_angles_deg[-1]
+        scale = self.units_spin.value()
+        x, y = self.route_points[index]
+        target = (x / scale, y / scale)
+        nearest = min(range(len(result.steer_axle_path)),
+                      key=lambda i: math.dist(result.steer_axle_path[i], target))
+        return result.steering_angles_deg[nearest]
+
+    def _load_steering_panel(self) -> None:
+        index, count = self._focused_waypoint, len(self.route_points)
+        if index is None or not 0 <= index < count:
+            self.steering_panel.show_empty()
+            return
+        path = self.active_path
+        if index == 0:
+            role = "start"
+        elif index == count - 1:
+            role = "end"
+        elif index in path.full_stops:
+            role = "stop"
+        else:
+            role = "through"
+        if index < len(path.reverse_segments):
+            reverse = path.reverse_segments[index]
+        else:
+            reverse = bool(path.settings and path.settings.reverse)
+        steer = {"start": path.start_steer_deg, "end": path.end_steer_deg,
+                 "stop": path.full_stops.get(index), "through": None}[role]
+        self.steering_panel.load(WaypointSteering(
+            index, count, path.name, role, reverse, steer, self._driven_steer_at(index),
+            self.steering_limit_spin.value(),
+            self._effective_start_heading() if role == "start" else None,
+        ))
+
     def _update_waypoint_focus(self) -> None:
-        if not hasattr(self, "start_panel") or not self._has_active_path():
+        if not hasattr(self, "steering_panel") or not self._has_active_path():
             return
         index, count = self._focused_waypoint, len(self.route_points)
         if index is not None and not 0 <= index < count:
             self._focused_waypoint = index = None
         self._render_protractor()
-        path = self.active_path
-        limit = self.steering_limit_spin.value()
-        if index == 0:
-            self.start_panel.title.setText(f"Start · {path.name}")
-            self.start_panel.load(path.start_steer_deg, limit, self._effective_start_heading())
-            self.start_panel.show()
-        else:
-            self.start_panel.hide()
-        if index is not None and count >= 2 and index == count - 1:
-            reverse = bool(path.reverse_segments and path.reverse_segments[-1])
-            driven = None
-            if self.simulation_result is not None and self.simulation_result.steering_angles_deg:
-                driven = self.simulation_result.steering_angles_deg[-1]
-            self.end_panel.title.setText(f"End · {path.name}")
-            self.end_panel.load(reverse, path.end_steer_deg, driven, limit)
-            self.end_panel.show()
-        else:
-            self.end_panel.hide()
-        self._position_waypoint_panels()
+        self._load_steering_panel()
+        if index is not None:
+            self._show_steering_dock()
         self._select_tree_waypoint(index)
-
-    def _waypoint_panel_closed(self) -> None:
-        if not self.start_panel.isVisible() and not self.end_panel.isVisible():
-            self._set_waypoint_focus(None)
-
-    def _position_waypoint_panels(self) -> None:
-        if not hasattr(self, "start_panel") or not self._has_active_path():
-            return
-        viewport = self.view.viewport().rect()
-        for panel, index in ((self.start_panel, 0), (self.end_panel, len(self.route_points) - 1)):
-            if not panel.isVisible() or not 0 <= index < len(self.route_points):
-                continue
-            panel.adjustSize()
-            x, y = self.route_points[index]
-            centre = self.view.mapFromScene(QPointF(x, -y))
-            gap = 30
-            if panel is self.start_panel and self.protractor_item is not None:
-                # Clear the ring, its degree labels and the heading readout.
-                edge = self.view.mapFromScene(QPointF(x + self.protractor_item.radius * 1.32, -y))
-                gap = max(gap, abs(edge.x() - centre.x()) + 48)
-            left = centre.x() + gap
-            if left + panel.width() > viewport.right() - 8:
-                left = centre.x() - gap - panel.width()
-            top = centre.y() - panel.height() // 2
-            left = max(8, min(left, viewport.right() - panel.width() - 8))
-            top = max(8, min(top, viewport.bottom() - panel.height() - 8))
-            panel.move(int(left), int(top))
-            panel.raise_()
 
     def _apply_start_change(self, label: str, live: bool) -> None:
         self.active_path.clearance_summary = None
@@ -2571,7 +2688,7 @@ class MainWindow(QMainWindow):
 
     def _start_heading_dragged(self, heading: float, live: bool) -> None:
         self.active_path.start_heading_deg = wrap_degrees(heading)
-        self.start_panel.set_heading(heading)
+        self.steering_panel.set_heading(heading)
         self._apply_start_change("Rotate start vehicle", live)
         if live:
             self.status.showMessage(f"Start heading {wrap_degrees(heading):.1f}° · release to set")
@@ -2593,7 +2710,7 @@ class MainWindow(QMainWindow):
         path.start_steer_deg = value
         self._apply_start_change("Change start wheel turn", live)
 
-    def _apply_end_change(self, label: str, live: bool) -> None:
+    def _apply_waypoint_change(self, label: str, live: bool) -> None:
         self.active_path.clearance_summary = None
         self._clear_envelope()
         self._queue_live_preview()
@@ -2602,34 +2719,69 @@ class MainWindow(QMainWindow):
             self._record_edit(label)
             self._refresh_path_tree()
 
-    def _end_gear_changed(self, reverse: bool) -> None:
-        path = self.active_path
-        if len(path.points) < 2:
+    def _full_stop_toggled(self, stopped: bool) -> None:
+        index, path = self._focused_waypoint, self.active_path
+        if index is None or not 0 < index < len(path.points) - 1:
+            self._load_steering_panel()
             return
-        while len(path.reverse_segments) < len(path.points) - 1:
-            path.reverse_segments.append(False)
-        path.reverse_segments[-1] = reverse
-        path.settings = replace(self._settings(), reverse=reverse)
-        self._sync_direction_action()
+        if stopped:
+            path.full_stops.setdefault(index, None)
+        else:
+            path.full_stops.pop(index, None)
+        enforce_gears(path)
         self._render_route()
-        self._apply_end_change("Change end gear", False)
-        self.status.showMessage(f"Last leg set to {'reverse' if reverse else 'forward'}")
+        self._apply_waypoint_change("Set full stop" if stopped else "Remove full stop", False)
+        self.status.showMessage(
+            f"Waypoint {index + 1}: full stop · choose the gear to set off in" if stopped
+            else f"Waypoint {index + 1}: driven through with the default mechanics"
+        )
 
-    def _end_steering_changed(self, value: float, live: bool) -> None:
-        if len(self.route_points) < 2:
+    def _waypoint_gear_changed(self, reverse: bool) -> None:
+        index, path = self._focused_waypoint, self.active_path
+        if index is None or not is_stop(path, index) or index == len(path.points) - 1 and index > 0:
             return
-        self.active_path.end_steer_deg = value
-        self.end_panel.status.setText("Set while stopped")
-        self.end_panel.reset_button.setEnabled(True)
-        self._apply_end_change("Change end wheel turn", live)
+        if index < len(path.reverse_segments):
+            path.reverse_segments[index] = reverse
+            enforce_gears(path)
+        if index >= len(path.reverse_segments) - 1:
+            # The gear of the last leg is also the gear for the next leg drawn.
+            path.settings = replace(self._settings(), reverse=reverse)
+            self._sync_direction_action()
+        self._render_route()
+        self._apply_waypoint_change("Change gear", False)
+        self.status.showMessage(f"Waypoint {index + 1}: sets off in {'reverse' if reverse else 'forward'}")
 
-    def _end_steering_reset(self) -> None:
-        if self.active_path.end_steer_deg is None:
+    def _waypoint_steering_changed(self, value: float, live: bool) -> None:
+        index, path = self._focused_waypoint, self.active_path
+        if index is None or not path.points:
             return
-        self.active_path.end_steer_deg = None
-        self.end_panel.status.setText("As driven")
-        self.end_panel.reset_button.setEnabled(False)
-        self._apply_end_change("Change end wheel turn", False)
+        if index == 0:
+            self._start_steering_changed(value, live)
+            return
+        if index == len(path.points) - 1:
+            path.end_steer_deg = value
+        elif index in path.full_stops:
+            path.full_stops[index] = value
+        else:
+            return
+        self.steering_panel.steer_status.setText("Turned while stopped")
+        self.steering_panel.reset_button.setEnabled(True)
+        self._apply_waypoint_change("Change wheel turn", live)
+
+    def _waypoint_steering_reset(self) -> None:
+        index, path = self._focused_waypoint, self.active_path
+        if index is None:
+            return
+        if index == len(path.points) - 1 and index > 0:
+            if path.end_steer_deg is None:
+                return
+            path.end_steer_deg = None
+        elif path.full_stops.get(index) is not None:
+            path.full_stops[index] = None
+        else:
+            return
+        self._apply_waypoint_change("Change wheel turn", False)
+        self._load_steering_panel()
 
     # ---- Path parameters panel ----------------------------------------------------------
 
@@ -2689,7 +2841,9 @@ class MainWindow(QMainWindow):
                 count = len(path.points)
                 for index, (x, y) in enumerate(path.points):
                     is_end = index == count - 1 and count >= 2
-                    role = "Start" if index == 0 else "End" if is_end else "Waypoint"
+                    is_full_stop = index in path.full_stops
+                    role = ("Start" if index == 0 else "End" if is_end
+                            else "Full stop" if is_full_stop else "Waypoint")
                     details = [f"{x:.2f}, {y:.2f}"]
                     if index > 0 and index - 1 < len(path.reverse_segments):
                         details.insert(0, "Reverse" if path.reverse_segments[index - 1] else "Forward")
@@ -2698,12 +2852,19 @@ class MainWindow(QMainWindow):
                         details.append(f"wheels {path.start_steer_deg:+.1f}°")
                     if is_end and path.end_steer_deg is not None:
                         details.append(f"wheels {path.end_steer_deg:+.1f}°")
+                    if is_full_stop:
+                        if index < len(path.reverse_segments):
+                            details.append("then " + ("reverse" if path.reverse_segments[index] else "forward"))
+                        if path.full_stops[index] is not None:
+                            details.append(f"wheels {path.full_stops[index]:+.1f}°")
                     child = QTreeWidgetItem([f"{index + 1} · {role}", " · ".join(details)])
                     child.setData(0, Qt.ItemDataRole.UserRole, ("waypoint", path.id, index))
                     if index == 0:
                         child.setForeground(0, QColor(START_WAYPOINT_COLOR))
                     elif is_end:
                         child.setForeground(0, QColor(END_WAYPOINT_COLOR))
+                    elif is_full_stop:
+                        child.setForeground(0, QColor(STOP_WAYPOINT_COLOR))
                     item.addChild(child)
                     if (path.id == self.active_path_id and index == self._focused_waypoint):
                         current = child
@@ -2783,7 +2944,6 @@ class MainWindow(QMainWindow):
             x, y = self.route_points[index]
             if not self.view.viewport().rect().contains(self.view.mapFromScene(QPointF(x, -y))):
                 self.view.centerOn(QPointF(x, -y))
-                self._position_waypoint_panels()
         elif index is None:
             self._set_waypoint_focus(None)
 
@@ -2825,9 +2985,12 @@ class MainWindow(QMainWindow):
         if self.route_points and math.dist(self.route_points[-1], (scene_x, scene_y)) < 1e-6:
             return
         if self.route_points:
-            self.active_path.reverse_segments.append(
-                bool(self.active_path.settings and self.active_path.settings.reverse)
-            )
+            next_gear = bool(self.active_path.settings and self.active_path.settings.reverse)
+            segments = self.active_path.reverse_segments
+            if segments and segments[-1] != next_gear:
+                # A gear change needs the vehicle to stop at the current last waypoint.
+                self.active_path.full_stops.setdefault(len(self.route_points) - 1, None)
+            segments.append(next_gear)
         self.route_points.append((scene_x, scene_y))
         self.active_path.clearance_summary = None
         self._clear_envelope()
@@ -2868,6 +3031,8 @@ class MainWindow(QMainWindow):
                      if best_index - 1 < len(self.active_path.reverse_segments)
                      else bool(self.active_path.settings and self.active_path.settings.reverse))
         self.active_path.reverse_segments.insert(best_index - 1, direction)
+        self.active_path.full_stops = shift_stops_for_insert(self.active_path.full_stops, best_index)
+        enforce_gears(self.active_path)
         self.active_path.clearance_summary = None
         self._clear_envelope()
         self._render_route()
@@ -2898,6 +3063,8 @@ class MainWindow(QMainWindow):
             old_directions[start] if start < len(old_directions) else False
             for start, _end in zip(retained, retained[1:])
         ]
+        self.active_path.full_stops = shift_stops_for_delete(self.active_path.full_stops, selected)
+        enforce_gears(self.active_path)
         self.active_path.clearance_summary = None
         self._clear_envelope()
         self._render_route()
@@ -2933,6 +3100,7 @@ class MainWindow(QMainWindow):
             self.active_path.start_heading_deg = None
             self.active_path.start_steer_deg = 0.0
         self.active_path.end_steer_deg = None
+        enforce_gears(self.active_path)
         self._focused_waypoint = None
         self.active_path.clearance_summary = None
         self._clear_envelope()
@@ -2954,6 +3122,7 @@ class MainWindow(QMainWindow):
         self.active_path.start_heading_deg = None
         self.active_path.start_steer_deg = 0.0
         self.active_path.end_steer_deg = None
+        self.active_path.full_stops.clear()
         self._focused_waypoint = None
         self._refresh_vehicle_station_list()
         self._clear_envelope()
@@ -2995,14 +3164,21 @@ class MainWindow(QMainWindow):
                 self._render_route_line()
                 last = len(self.route_points) - 1
                 for index, (x, y) in enumerate(self.route_points):
+                    stop = index in self.active_path.full_stops
                     color = (START_WAYPOINT_COLOR if index == 0
                              else END_WAYPOINT_COLOR if index == last
+                             else STOP_WAYPOINT_COLOR if stop
                              else self.active_path.color)
                     marker = WaypointItem(index, (x, y), color, self._move_waypoint)
                     if index == 0:
                         marker.setToolTip("Start waypoint · drag to move · select to rotate the vehicle")
                     elif index == last:
-                        marker.setToolTip("End waypoint · drag to move · select to set gear and wheel turn")
+                        marker.setToolTip("End waypoint · drag to move · select for steering controls")
+                    elif stop:
+                        marker.setRect(-8, -8, 16, 16)
+                        marker.setToolTip(f"Waypoint {index + 1} · full stop · select for steering controls")
+                    else:
+                        marker.setToolTip(f"Waypoint {index + 1} · drag to move · select for steering controls")
                     self.view.scene.addItem(marker)
                     self.route_items.append(marker)
                     if index == self._focused_waypoint:
@@ -3073,7 +3249,6 @@ class MainWindow(QMainWindow):
             self._render_route_line()
             if index == 0 and self.protractor_item is not None:
                 self.protractor_item.setPos(x, -y)
-            self._position_waypoint_panels()
         else:
             self._render_route()
         self._queue_live_preview()
@@ -3228,11 +3403,18 @@ class MainWindow(QMainWindow):
         scale = self.units_spin.value()
         self._clear_envelope()
         directions = list(self.active_path.reverse_segments)
+        pose = PathPose.of(self.active_path)
         if len(route) > len(self.route_points):
-            directions.append(bool(self.active_path.settings and self.active_path.settings.reverse))
+            next_gear = bool(self.active_path.settings and self.active_path.settings.reverse)
+            last = len(self.route_points) - 1
+            if directions and directions[-1] != next_gear and last > 0:
+                # Changing gear for the next leg stops the vehicle at the last waypoint.
+                stops = dict(self.active_path.full_stops)
+                stops.setdefault(last, None)
+                pose = replace(pose, full_stops=tuple(sorted(stops.items())))
+            directions.append(next_gear)
         worker = _PreviewWorker(
-            token, route, geometry, self._settings(), scale, fast_preview, directions,
-            PathPose.of(self.active_path),
+            token, route, geometry, self._settings(), scale, fast_preview, directions, pose,
         )
         worker.signals.finished.connect(self._preview_completed)
         self._preview_running = True
@@ -3295,6 +3477,9 @@ class MainWindow(QMainWindow):
                 )
                 self._preview_validity = "valid" if reachable else "invalid"
                 state = "" if reachable else " · candidate exceeds steering/path limits"
+                if not result.path_complete and any(self.active_path.reverse_segments):
+                    state = (" · the vehicle lost the path on a reverse leg: reversing is only "
+                             "tracked on straight or gently curved legs")
                 route_gears = list(self.active_path.reverse_segments)
                 if self.view.drawing_mode:
                     route_gears.append(bool(self.active_path.settings and self.active_path.settings.reverse))
@@ -3314,8 +3499,9 @@ class MainWindow(QMainWindow):
                 )
             self._render_hover_cursor()
             self._render_start_pose()
-            if self.end_panel.isVisible() and self.active_path.end_steer_deg is None and self.simulation_result:
-                self.end_panel.steering.set_value(self.simulation_result.steering_angles_deg[-1])
+            if self._focused_waypoint is not None and not self.steering_panel.steering.slider.isSliderDown():
+                # Refresh the as-driven wheel angle shown for the selected waypoint.
+                self._load_steering_panel()
             if self._clearance_pending:
                 self._run_clearance_check()
 

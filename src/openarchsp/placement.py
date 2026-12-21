@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPainterPathStroker, QPen, QTransform
@@ -412,104 +413,89 @@ class SteeringControl(QWidget):
         self.changed.emit(value, False)
 
 
-class FloatingPanel(QFrame):
-    """Small panel that floats over the drawing next to a waypoint."""
-
-    closed = Signal()
-
-    def __init__(self, title: str, accent: str, parent: QWidget) -> None:
-        super().__init__(parent)
-        self.setObjectName("floatingPanel")
-        self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setStyleSheet(
-            "#floatingPanel { background: #24272b; border: 1px solid #454b52; "
-            f"border-left: 3px solid {accent}; border-radius: 5px; }}"
-            "#floatingPanel QLabel { background: transparent; }"
-            "#floatingPanel QToolButton { border: 1px solid #454b52; padding: 4px 9px; }"
-            "#floatingPanel QToolButton:checked { background: #3d7165; border-color: #8fcbb7; }"
-        )
-        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(12, 8, 10, 10)
-        self.body.setSpacing(7)
-        header = QHBoxLayout()
-        self.title = QLabel(title)
-        self.title.setStyleSheet(f"color: {accent}; font-weight: 600;")
-        header.addWidget(self.title, 1)
-        close = QToolButton()
-        close.setText("×")
-        close.setAutoRaise(True)
-        close.setToolTip("Close")
-        close.setStyleSheet("QToolButton { border: 0; padding: 0 4px; font-size: 14px; }")
-        close.clicked.connect(self._close)
-        header.addWidget(close)
-        self.body.addLayout(header)
-        self.anchor: Point | None = None
-        self.hide()
-
-    def add_row(self, label: str, widget: QWidget) -> None:
-        row = QHBoxLayout()
-        caption = QLabel(label)
-        caption.setMinimumWidth(78)
-        caption.setStyleSheet("color: #bbc4ca;")
-        row.addWidget(caption)
-        row.addWidget(widget, 1)
-        self.body.addLayout(row)
-
-    def _close(self) -> None:
-        self.hide()
-        self.closed.emit()
+STOP_WAYPOINT_COLOR = "#e25c5c"
 
 
-class StartWaypointPanel(FloatingPanel):
-    """Start pose controls shown next to a placed vehicle."""
+@dataclass
+class WaypointSteering:
+    """What the Steering controls show for one waypoint."""
 
-    steeringChanged = Signal(float, bool)
+    index: int
+    count: int
+    path_name: str
+    role: str  # "start", "end", "stop" or "through"
+    reverse: bool  # gear of the leg leaving this waypoint
+    steer_deg: float | None  # angle set at the stop; None keeps the angle as driven
+    driven_deg: float | None  # angle the simulation reaches at this waypoint
+    limit_deg: float
+    heading_deg: float | None = None  # start only
+
+
+class SteeringControlsPanel(QWidget):
+    """Steering controls for the selected waypoint, shown in a floating, dockable window.
+
+    Every waypoint gets the panel. A waypoint that is driven through follows the
+    default mechanics; pressing Full stop makes the vehicle halt there, which
+    unlocks a gear selector and a road-wheel angle set while stopped. The start
+    and the end are always stops.
+    """
+
+    fullStopToggled = Signal(bool)
+    gearChanged = Signal(bool)  # True for reverse
+    steeringChanged = Signal(float, bool)  # value, live
+    steeringReset = Signal()
     headingChanged = Signal(float)
 
-    def __init__(self, parent: QWidget) -> None:
-        super().__init__("Start · wheel turn", START_WAYPOINT_COLOR, parent)
-        self.steering = SteeringControl(parent=self)
-        self.add_row("Road wheels", self.steering)
-        self.heading = QDoubleSpinBox()
-        self.heading.setRange(0.0, 359.9)
-        self.heading.setWrapping(True)
-        self.heading.setDecimals(1)
-        self.heading.setSuffix(" °")
-        self.heading.setKeyboardTracking(False)
-        self.heading.setToolTip("Vehicle heading, anticlockwise from the drawing's +X axis")
-        self.add_row("Heading", self.heading)
-        hint = QLabel("Drag the protractor ring to rotate · Shift snaps to 15°")
-        hint.setStyleSheet("color: #838c92; font-size: 11px;")
-        self.body.addWidget(hint)
-        self.steering.changed.connect(self.steeringChanged)
-        self.heading.valueChanged.connect(self.headingChanged)
+    def __init__(self, forward_icon=None, reverse_icon=None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("steeringControls")
+        self.setStyleSheet(
+            "#steeringControls QLabel { background: transparent; }"
+            "#steeringControls QToolButton { border: 1px solid #454b52; padding: 5px 10px; }"
+            "#steeringControls QToolButton:checked { background: #3d7165; border-color: #8fcbb7; }"
+            "#fullStopButton { padding: 7px 10px; font-weight: 600; }"
+            f"#fullStopButton:checked {{ background: #7a2f2f; border-color: {STOP_WAYPOINT_COLOR}; color: #fff; }}"
+        )
+        self.setMinimumWidth(300)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 10, 12, 12)
+        outer.setSpacing(8)
 
-    def load(self, steer_deg: float, limit_deg: float, heading_deg: float) -> None:
-        self.steering.set_limit(limit_deg)
-        self.steering.set_value(steer_deg)
-        self.set_heading(heading_deg)
-        self.adjustSize()
+        self.empty_label = QLabel("Select a waypoint on the drawing or in Path parameters "
+                                  "to set its steering.")
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setStyleSheet("color: #9eaaa6;")
+        outer.addWidget(self.empty_label)
 
-    def set_heading(self, heading_deg: float) -> None:
-        self.heading.blockSignals(True)
-        self.heading.setValue(round(wrap_degrees(heading_deg), 1) % 360.0)
-        self.heading.blockSignals(False)
+        self.controls = QWidget()
+        layout = QVBoxLayout(self.controls)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.title = QLabel()
+        self.title.setStyleSheet("font-weight: 600; font-size: 13px;")
+        self.role_label = QLabel()
+        self.role_label.setWordWrap(True)
+        self.role_label.setStyleSheet("color: #bbc4ca;")
+        layout.addWidget(self.title)
+        layout.addWidget(self.role_label)
 
+        self.full_stop_button = QPushButton("Full stop")
+        self.full_stop_button.setObjectName("fullStopButton")
+        self.full_stop_button.setCheckable(True)
+        self.full_stop_button.setToolTip(
+            "Stop the vehicle at this waypoint. While stopped the gear can change and the "
+            "wheels can be turned."
+        )
+        layout.addWidget(self.full_stop_button)
 
-class EndWaypointPanel(FloatingPanel):
-    """Gear and steering controls for the last waypoint."""
-
-    gearChanged = Signal(bool)  # True for reverse
-    steeringChanged = Signal(float, bool)
-    steeringReset = Signal()
-
-    def __init__(self, parent: QWidget, forward_icon=None, reverse_icon=None) -> None:
-        super().__init__("End · gear and wheel turn", END_WAYPOINT_COLOR, parent)
-        gear_row = QWidget()
-        gear_layout = QHBoxLayout(gear_row)
+        self.gear_row = QWidget()
+        gear_layout = QHBoxLayout(self.gear_row)
         gear_layout.setContentsMargins(0, 0, 0, 0)
         gear_layout.setSpacing(0)
+        caption = QLabel("Gear")
+        caption.setMinimumWidth(92)
+        caption.setStyleSheet("color: #bbc4ca;")
+        gear_layout.addWidget(caption)
         self.forward_button = QToolButton()
         self.forward_button.setText("Forward")
         self.reverse_button = QToolButton()
@@ -523,31 +509,123 @@ class EndWaypointPanel(FloatingPanel):
             self.gear_group.addButton(button)
             gear_layout.addWidget(button)
         gear_layout.addStretch(1)
-        self.add_row("Gear", gear_row)
+        layout.addWidget(self.gear_row)
+
+        wheel_row = QHBoxLayout()
+        self.wheel_caption = QLabel("Road wheels")
+        self.wheel_caption.setMinimumWidth(92)
+        self.wheel_caption.setStyleSheet("color: #bbc4ca;")
         self.steering = SteeringControl(parent=self)
-        self.add_row("Road wheels", self.steering)
+        wheel_row.addWidget(self.wheel_caption)
+        wheel_row.addWidget(self.steering, 1)
+        layout.addLayout(wheel_row)
+        reset_row = QHBoxLayout()
+        self.steer_status = QLabel()
+        self.steer_status.setStyleSheet("color: #838c92; font-size: 11px;")
         self.reset_button = QPushButton("As driven")
         self.reset_button.setToolTip("Keep the wheel angle the vehicle arrives with")
-        self.status = QLabel()
-        self.status.setStyleSheet("color: #838c92; font-size: 11px;")
-        reset_row = QHBoxLayout()
-        reset_row.addWidget(self.status, 1)
+        reset_row.addWidget(self.steer_status, 1)
         reset_row.addWidget(self.reset_button)
-        self.body.addLayout(reset_row)
+        layout.addLayout(reset_row)
+
+        self.heading_row = QWidget()
+        heading_layout = QHBoxLayout(self.heading_row)
+        heading_layout.setContentsMargins(0, 0, 0, 0)
+        heading_caption = QLabel("Heading")
+        heading_caption.setMinimumWidth(92)
+        heading_caption.setStyleSheet("color: #bbc4ca;")
+        self.heading = QDoubleSpinBox()
+        self.heading.setRange(0.0, 359.9)
+        self.heading.setWrapping(True)
+        self.heading.setDecimals(1)
+        self.heading.setSuffix(" °")
+        self.heading.setKeyboardTracking(False)
+        self.heading.setToolTip("Vehicle heading, anticlockwise from the drawing's +X axis. "
+                                "Or drag the protractor ring on the drawing.")
+        heading_layout.addWidget(heading_caption)
+        heading_layout.addWidget(self.heading, 1)
+        layout.addWidget(self.heading_row)
+
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet("color: #838c92; font-size: 11px;")
+        layout.addWidget(self.hint)
+        outer.addWidget(self.controls)
+        outer.addStretch(1)
+
+        self.full_stop_button.clicked.connect(self.fullStopToggled)
         self.forward_button.clicked.connect(lambda: self.gearChanged.emit(False))
         self.reverse_button.clicked.connect(lambda: self.gearChanged.emit(True))
         self.steering.changed.connect(self.steeringChanged)
         self.reset_button.clicked.connect(self.steeringReset)
+        self.heading.valueChanged.connect(self.headingChanged)
+        self.show_empty()
 
-    def load(self, reverse: bool, steer_deg: float | None, driven_deg: float | None, limit_deg: float) -> None:
-        self.forward_button.setChecked(not reverse)
-        self.reverse_button.setChecked(reverse)
-        self.steering.set_limit(limit_deg)
-        shown = steer_deg if steer_deg is not None else (driven_deg or 0.0)
+    def show_empty(self, message: str | None = None) -> None:
+        if message:
+            self.empty_label.setText(message)
+        self.empty_label.show()
+        self.controls.hide()
+
+    def load(self, state: WaypointSteering) -> None:
+        self.empty_label.hide()
+        self.controls.show()
+        color = {"start": START_WAYPOINT_COLOR, "end": END_WAYPOINT_COLOR,
+                 "stop": STOP_WAYPOINT_COLOR}.get(state.role, "#e5e8eb")
+        name = {"start": "Start", "end": "End", "stop": "Full stop"}.get(state.role, "Waypoint")
+        self.title.setText(f"Waypoint {state.index + 1} of {state.count} · {name}")
+        self.title.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {color};")
+        stopped = state.role != "through"
+        locked = state.role in ("start", "end")
+        self.full_stop_button.setChecked(stopped)
+        self.full_stop_button.setEnabled(not locked)
+        self.full_stop_button.setText("Full stop" + (" · path start" if state.role == "start" else
+                                                     " · path end" if state.role == "end" else ""))
+        self.role_label.setText({
+            "start": f"{state.path_name} · the vehicle starts here, stationary.",
+            "end": f"{state.path_name} · the vehicle finishes here and stops.",
+            "stop": f"{state.path_name} · the vehicle stops here, then sets off in the chosen gear.",
+            "through": f"{state.path_name} · driven through with the default mechanics. "
+                       "Press Full stop to stop here.",
+        }[state.role])
+        # Gear only exists at a stop, and the end has no leg after it.
+        self.gear_row.setVisible(stopped and state.role != "end")
+        self.forward_button.setChecked(not state.reverse)
+        self.reverse_button.setChecked(state.reverse)
+        self.steering.set_limit(state.limit_deg)
+        shown = state.steer_deg if state.steer_deg is not None else (state.driven_deg or 0.0)
         self.steering.set_value(shown)
-        self.status.setText("Set while stopped" if steer_deg is not None else "As driven")
-        self.reset_button.setEnabled(steer_deg is not None)
-        self.adjustSize()
+        self.steering.setEnabled(stopped)
+        if state.role == "start":
+            self.wheel_caption.setText("Wheels at start")
+            self.steer_status.setText("Set before moving off")
+            self.reset_button.hide()
+        elif stopped:
+            self.wheel_caption.setText("Wheels at stop")
+            self.steer_status.setText("Turned while stopped" if state.steer_deg is not None else "As driven")
+            self.reset_button.show()
+            self.reset_button.setEnabled(state.steer_deg is not None)
+        else:
+            self.wheel_caption.setText("Road wheels")
+            self.steer_status.setText(
+                "As driven" if state.driven_deg is not None else "Calculated when the path is driven"
+            )
+            self.reset_button.hide()
+        self.heading_row.setVisible(state.role == "start" and state.heading_deg is not None)
+        if state.heading_deg is not None:
+            self.set_heading(state.heading_deg)
+        self.hint.setText({
+            "start": "Drag the protractor ring on the drawing to turn the vehicle · Shift snaps to 15°.",
+            "stop": "Changing gear here makes a three-point-turn style manoeuvre.",
+            "end": "The wheel angle is set while stopped and changes the final pose only.",
+            "through": "",
+        }[state.role])
+        self.hint.setVisible(bool(self.hint.text()))
+
+    def set_heading(self, heading_deg: float) -> None:
+        self.heading.blockSignals(True)
+        self.heading.setValue(round(wrap_degrees(heading_deg), 1) % 360.0)
+        self.heading.blockSignals(False)
 
 
 class CollapsibleSection(QWidget):

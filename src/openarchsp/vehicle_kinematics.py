@@ -216,6 +216,10 @@ class SimulationResult:
     dry_steering: bool = False
 
 
+# Beyond this tracking error on a reverse leg the vehicle has lost the path.
+REVERSE_DIVERGENCE_LIMIT_M = 6.0
+
+
 def _unit(angle: float) -> Point:
     return math.cos(angle), math.sin(angle)
 
@@ -624,6 +628,7 @@ def simulate_combination(
     start_heading_rad: float | None = None,
     start_steer_deg: float = 0.0,
     end_steer_deg: float | None = None,
+    initial_trailer_headings: Sequence[float] | None = None,
 ) -> SimulationResult:
     """Simulate a vehicle combination moving forward or in reverse.
 
@@ -709,6 +714,9 @@ def simulate_combination(
     maximum_path_error = 0.0
     path_complete = False
     steering_rate_saturated = False
+    rear_segment = 0
+    rear_progress = 0.0
+    end_heading = target_samples[-1].heading_rad
     maximum_duration = max(60.0, total_target_length / speed * 4 + 30.0)
     maximum_steps = min(max_poses - 1, math.ceil(maximum_duration / dt))
 
@@ -721,24 +729,55 @@ def simulate_combination(
         sample_segment = min(path_segment, len(target_route_segments) - 1)
         segment_reverse = reverse_segments[target_route_segments[sample_segment]]
         direction_sign = -1.0 if segment_reverse else 1.0
+        if segment_reverse:
+            # Reversing, the rear axle leads and is the axle held on the path.
+            _rear_point, rear_s, rear_segment, path_error = _project_onto_path(
+                rear_axle, target_samples, rear_segment, projection_segments
+            )
+            rear_progress = max(rear_progress, rear_s)
+            end_point = target_samples[-1].point
+            past_end = _dot(_sub(rear_axle, end_point), _unit(end_heading))
+            if past_end > 0:
+                # Past the end the rear axle runs straight on while the front arrives.
+                path_error = abs(_dot(_sub(rear_axle, end_point), _normal(end_heading)))
         maximum_path_error = max(maximum_path_error, path_error)
+        if segment_reverse and path_error > REVERSE_DIVERGENCE_LIMIT_M:
+            # Reversing along a set path is unstable: once the vehicle is this
+            # far off it will not recover, so stop rather than wander in circles.
+            break
         distance_to_end = math.dist(front, target_samples[-1].point)
         if progress >= total_target_length - spacing_m and distance_to_end <= max(0.5, 2 * spacing_m):
             path_complete = True
             break
 
-        target_s = min(total_target_length, progress + lookahead)
-        aim = _point_at_distance(target_s, target_samples, target_distances)
-        chord = _sub(aim, front)
-        chord_length = max(math.hypot(*chord), 0.1)
-        front_course = heading + steering_angle + (math.pi if segment_reverse else 0.0)
-        aim_angle = math.atan2(chord[1], chord[0])
-        heading_error = _wrap_angle(aim_angle - front_course)
-        desired_curvature = 2 * math.sin(heading_error) / chord_length
         if segment_reverse:
+            # Reversing, the rear axle leads: steer it along the path the way a
+            # driver does. Tracking the trailing steer axle instead is unstable,
+            # and the body swings off any line that is not exactly straight.
+            target_s = rear_progress + lookahead
+            if target_s <= total_target_length:
+                aim = _point_at_distance(target_s, target_samples, target_distances)
+            else:
+                # Beyond the end, carry on straight so the front axle can arrive.
+                aim = _add(target_samples[-1].point,
+                           _scale(_unit(end_heading), target_s - total_target_length))
+            chord = _sub(aim, rear_axle)
+            chord_length = max(math.hypot(*chord), 0.1)
+            heading_error = _wrap_angle(math.atan2(chord[1], chord[0]) - (heading + math.pi))
+            desired_curvature = 2 * math.sin(heading_error) / chord_length
             desired_steering = math.atan(-geometry.steer_axle_m * desired_curvature)
-            steering_rate = (desired_steering - steering_angle) / dt
-        else:
+            # Turn the wheels toward the target at a rate that grows with speed,
+            # as the forward branch does, rather than demanding a jump each step.
+            steering_rate = (desired_steering - steering_angle) * 2 * speed / geometry.steer_axle_m
+        if not segment_reverse:
+            target_s = min(total_target_length, progress + lookahead)
+            aim = _point_at_distance(target_s, target_samples, target_distances)
+            chord = _sub(aim, front)
+            chord_length = max(math.hypot(*chord), 0.1)
+            front_course = heading + steering_angle
+            aim_angle = math.atan2(chord[1], chord[0])
+            heading_error = _wrap_angle(aim_angle - front_course)
+            desired_curvature = 2 * math.sin(heading_error) / chord_length
             desired_steering = math.atan(geometry.steer_axle_m * desired_curvature)
             curvature_rate = speed / max(math.cos(steering_angle), 1e-4) * (
                 desired_curvature - math.sin(steering_angle) / geometry.steer_axle_m
@@ -825,7 +864,11 @@ def simulate_combination(
             _sub(reference, _scale(_unit(heading), towing_unit.rear_hitch_m))
             for reference, heading in towing_poses
         ]
-        trailer_headings = [towing_poses[0][1]]
+        trailer_headings = [
+            initial_trailer_headings[unit_index - 1]
+            if initial_trailer_headings is not None and unit_index - 1 < len(initial_trailer_headings)
+            else towing_poses[0][1]
+        ]
         trailer_references = [
             _sub(hitches[0], _scale(_unit(trailer_headings[0]), hitch_distance))
         ]
@@ -965,3 +1008,111 @@ def simulate_combination(
         path_complete,
         dry_steering,
     )
+
+
+def merge_simulation_results(results: Sequence[SimulationResult], complete: bool) -> SimulationResult:
+    """Join consecutive legs into one result, pose arrays in driving order."""
+    units: list[UnitTrajectory] = []
+    for unit_index, first in enumerate(results[0].units):
+        legs = [result.units[unit_index] for result in results]
+        axle: dict[str, tuple[Point, ...]] = {}
+        wheels: dict[str, tuple[Point, ...]] = {}
+        for leg in legs:
+            for key, points in leg.axle_traces.items():
+                axle[key] = axle.get(key, ()) + points
+            for key, points in leg.wheel_traces.items():
+                wheels[key] = wheels.get(key, ()) + points
+        units.append(UnitTrajectory(
+            first.name,
+            tuple(point for leg in legs for point in leg.reference_points),
+            tuple(value for leg in legs for value in leg.headings_rad),
+            axle,
+            wheels,
+            tuple(value for leg in legs for value in leg.articulation_deg),
+        ))
+    offtracking: dict[str, float] = {}
+    for result in results:
+        for key, value in result.offtracking_by_axle_m.items():
+            offtracking[key] = max(offtracking.get(key, 0.0), value)
+    return SimulationResult(
+        unary_union([result.envelope for result in results]),
+        tuple(point for result in results for point in result.steer_axle_path),
+        tuple(point for result in results for point in result.target_steer_axle_path),
+        tuple(value for result in results for value in result.steering_angles_deg),
+        tuple(units),
+        offtracking,
+        max(result.maximum_articulation_deg for result in results),
+        sum(result.path_length_m for result in results),
+        tuple(pair for result in results for pair in result.front_wheel_angles_deg),
+        max(result.max_steering_rate_deg_s for result in results),
+        results[0].allowed_steering_rate_deg_s,
+        any(result.steering_rate_saturated for result in results),
+        max(result.maximum_path_error_m for result in results),
+        complete,
+        results[0].dry_steering,
+    )
+
+
+def simulate_route(
+    route: Sequence[Point],
+    geometry: CombinationGeometry,
+    *,
+    reverse_segments: Sequence[bool] | None = None,
+    reverse: bool = False,
+    stop_indices: Sequence[int] = (),
+    stop_steer_deg: dict[int, float | None] | None = None,
+    start_heading_rad: float | None = None,
+    start_steer_deg: float = 0.0,
+    end_steer_deg: float | None = None,
+    **options: object,
+) -> SimulationResult:
+    """Drive a route that may come to a full stop at intermediate waypoints.
+
+    At each full stop the vehicle halts on the waypoint, may turn its road
+    wheels while stationary (``stop_steer_deg``) and may change gear: the next
+    leg leaves along the stopped body in the gear set for it. Each leg starts
+    from the previous leg's final pose, trailer angles included. Without stops
+    this is :func:`simulate_combination`.
+    """
+    points = [(float(x), float(y)) for x, y in route]
+    if reverse_segments is None:
+        reverse_segments = [reverse] * (len(points) - 1)
+    directions = list(reverse_segments)
+    if len(directions) != len(points) - 1:
+        raise ValueError("Travel directions must be provided for each route segment.")
+    cuts = sorted({index for index in stop_indices if 0 < index < len(points) - 1})
+    if not cuts:
+        return simulate_combination(
+            points, geometry, reverse_segments=directions, start_heading_rad=start_heading_rad,
+            start_steer_deg=start_steer_deg, end_steer_deg=end_steer_deg, **options,
+        )
+    stop_steer = stop_steer_deg or {}
+    bounds = [0, *cuts, len(points) - 1]
+    results: list[SimulationResult] = []
+    heading, steer, trailers, start_point = start_heading_rad, start_steer_deg, None, points[0]
+    for leg_index, (first, last) in enumerate(zip(bounds, bounds[1:])):
+        if leg_index:
+            stopped_steer = stop_steer.get(first)
+            if stopped_steer is not None:
+                steer = stopped_steer
+        final_leg = leg_index == len(bounds) - 2
+        try:
+            result = simulate_combination(
+                [start_point, *points[first + 1:last + 1]], geometry,
+                reverse_segments=directions[first:last], start_heading_rad=heading,
+                start_steer_deg=steer, end_steer_deg=end_steer_deg if final_leg else None,
+                initial_trailer_headings=trailers, **options,
+            )
+        except ValueError as error:
+            if not leg_index:
+                raise
+            raise ValueError(f"After the full stop at waypoint {first + 1}: {error}") from error
+        results.append(result)
+        if not result.path_complete:
+            break
+        heading = result.units[0].headings_rad[-1]
+        steer = result.steering_angles_deg[-1]
+        trailers = [unit.headings_rad[-1] for unit in result.units[1:]]
+        start_point = result.steer_axle_path[-1]
+    complete = len(results) == len(bounds) - 1 and all(result.path_complete for result in results)
+    return merge_simulation_results(results, complete)

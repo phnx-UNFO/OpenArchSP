@@ -21,6 +21,7 @@ class PathState:
     start_heading_deg: float | None = None
     start_steer_deg: float = 0.0
     end_steer_deg: float | None = None
+    full_stops: tuple = ()
 
 
 @dataclass(frozen=True)

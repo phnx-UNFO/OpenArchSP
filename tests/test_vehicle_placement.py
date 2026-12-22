@@ -8,7 +8,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import ezdxf
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QPointF, QSettings, Qt
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 
 from openarchsp.app import MainWindow, WaypointItem
@@ -168,13 +168,11 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertIn(w.snapshot_action, tabs["Export"])
         # Every group carries a section name; the vehicle section comes first on Path.
         groups = {name: [title for title, _tools in groups] for name, groups in w.ribbon_groups.items()}
-        self.assertEqual(groups["Path"], ["Vehicle", "Paths", "Waypoints", "Steering", "Analysis"])
-        self.assertIn("Playback", groups["Visualisation"])
-        self.assertIn("Snapshot", groups["Export"])
-        vehicle_tools = dict(w.ribbon_groups["Path"])["Vehicle"]
-        vehicle_actions = vehicle_tools.actions()
-        combo_action = next(a for a in vehicle_actions if vehicle_tools.widgetForAction(a) is w.ribbon_vehicle_combo)
-        self.assertLess(vehicle_actions.index(combo_action), vehicle_actions.index(w.place_vehicle_action))
+        self.assertEqual(groups["Path"], ["Vehicle", "Draw path", "Waypoints", "Paths", "Steering & analysis"])
+        self.assertIn("Draw", groups["Project setup"])
+        self.assertIn(w.pick_path_action, tabs["Path"])
+        for action in w.sketch_actions.values():
+            self.assertIn(action, tabs["Project setup"])
         w.vehicle_combo.setCurrentIndex(2)
         self.assertEqual(w.ribbon_vehicle_combo.currentIndex(), 2)
 
@@ -579,6 +577,143 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertEqual(w.steering_dock.features(), QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
         w.pin_steering_action.setChecked(False)
         self.assertTrue(w.steering_dock.isFloating())
+
+    def test_sketch_tools_draw_lines_arcs_and_fillets(self):
+        w = self.window
+        w.view.resetTransform()
+        w.sketch_actions["line"].trigger()
+        w._sketch_clicked(0.0, 0.0)
+        w._sketch_clicked(10.0, 0.0)
+        w._sketch_clicked(10.0, 10.0)            # chains on from the last end
+        w._sketch_escape()
+        w._sketch_escape()
+        self.assertEqual([e.kind for e in w.sketch_elements], ["line", "line"])
+        self.assertFalse(w.view.sketch_mode)
+        w.sketch_actions["fillet"].trigger()
+        a, b = w.sketch_elements
+        w._sketch_clicked(5.0, 0.0)
+        w._sketch_clicked(10.0, 5.0)
+        w._sketch_clicked(8.0, 2.0)
+        self.assertEqual(sorted(e.kind for e in w.sketch_elements), ["fillet", "line", "line"])
+        w.cancel_sketch_tool()
+        for tool, clicks in (("rect", [(20, 0), (25, 5)]), ("circle", [(30, 0), (32, 0)]),
+                             ("polygon_in", [(40, 0), (42, 0)]), ("arc_3pt", [(50, 0), (55, 0), (52, 2)]),
+                             ("ellipse", [(60, 0), (64, 0), (60, 2)]),
+                             ("ellipse_partial", [(70, 0), (74, 0), (72, 1)])):
+            w.sketch_actions[tool].trigger()
+            for x, y in clicks:
+                w._sketch_clicked(float(x), float(y))
+            w.cancel_sketch_tool()
+        w.sketch_actions["spline"].trigger()
+        for x, y in ((0, 20), (5, 25), (10, 20)):
+            w._sketch_clicked(float(x), float(y))
+        w._sketch_finished()
+        w.cancel_sketch_tool()
+        kinds = [e.kind for e in w.sketch_elements]
+        for kind in ("rect", "circle", "polygon_in", "arc_3pt", "ellipse", "ellipse_partial", "spline"):
+            self.assertIn(kind, kinds)
+        count = len(w.sketch_elements)
+        w.undo_action.trigger()
+        self.assertEqual(len(w.sketch_elements), count - 1)
+        project = self.folder / "sketch.oasp"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
+            self.assertTrue(w.save_editable_project())
+        w.load_drawing(str(project))
+        self.assertEqual(len(w.sketch_elements), count - 1)
+
+    def test_selection_drives_the_parameters_sidebar_and_delete_key(self):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QKeyEvent
+        w = self.window
+        self.assertIs(w.properties_stack.currentWidget(), w.properties_empty)
+        w.sketch_actions["line"].trigger()
+        w._sketch_clicked(0.0, 5.0)
+        w._sketch_clicked(10.0, 5.0)
+        w.cancel_sketch_tool()
+        item = w.sketch_items[0]
+        item.setSelected(True)
+        self.assertIs(w.properties_stack.currentWidget(), w.element_page)
+        w.view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(w.sketch_elements, [])
+        self.assertIs(w.properties_stack.currentWidget(), w.properties_empty)
+        # Paths are selectable in the viewport.
+        self.drive()
+        w.view.scene.clearSelection()
+        w.route_line_item.setSelected(True)
+        self.assertEqual(w._selection_target(), ("path", w.active_path_id))
+        self.assertIs(w.properties_stack.currentWidget(), w.properties_path)
+
+    def test_parking_lot_grips_stretch_and_add_a_row(self):
+        from openarchsp.parking import lot_geometry
+        w = self.window
+        w.parking_lot_action.trigger()
+        w._parking_clicked(0.0, 0.0)
+        w._parking_clicked(20.0, 0.0)
+        lot = w.parking_lots[0]
+        self.assertAlmostEqual(lot.end[0], 19.2)          # snapped to whole bays
+        roles = {g.role for g in w.parking_grip_items}
+        self.assertEqual(roles, {"start", "end", "drive_start", "drive_end", "plus"})
+        w._lot_grip("end", QPointF(30.0, 0.0), True)
+        w._lot_grip("end", QPointF(30.0, 0.0), False)
+        self.assertEqual(lot_geometry(w.parking_lots[0], 1.0).count, 12)
+        w._lot_grip("drive_end", QPointF(30.8 + 2.0, 2.9), False)
+        self.assertAlmostEqual(w.parking_lots[0].drive_end_m, 4.0, places=1)
+        w._lot_grip("drive_end", QPointF(29.0, 2.9), False)
+        self.assertEqual(w.parking_lots[0].drive_end_m, 0.0)    # never shorter than the bays
+        w._lot_grip("plus", QPointF(0, 0), False)
+        self.assertTrue(w.parking_lots[0].opposite)
+        self.assertEqual(len(lot_geometry(w.parking_lots[0], 1.0).bays), 24)
+        w.undo_action.trigger()
+        self.assertFalse(w.parking_lots[0].opposite)
+
+    def test_lot_envelope_follows_figure_5_2(self):
+        from openarchsp.parking import ParkingLot, lot_geometry
+        outline = lot_geometry(ParkingLot.new((0, 0), (2.4, 0)), 1.0).envelopes[0]
+        xs = sorted({round(x, 3) for x, _y in outline})
+        ys = sorted({round(y, 3) for _x, y in outline})
+        self.assertEqual(xs, [-0.3, 0.0, 0.2, 0.25, 2.15, 2.2, 2.4, 2.7])
+        self.assertEqual(ys, [0.0, 0.75, 1.75, 3.65, 4.2, 5.1, 5.4])
+
+    def test_path_follows_a_picked_line(self):
+        w = self.window
+        w.view.resetTransform()
+        w.sketch_actions["arc_3pt"].trigger()
+        for x, y in ((0, 0), (20, 0), (10, 6)):
+            w._sketch_clicked(float(x), float(y))
+        w.cancel_sketch_tool()
+        w.pick_path_action.trigger()
+        w._picked_at(20.0, -0.0)
+        self.assertGreater(len(w.route_points), 3)
+        self.assertAlmostEqual(w.route_points[0][0], 20.0, places=3)
+        self.assertFalse(w.view.pick_mode)
+
+    def test_context_menus_offer_actions_for_each_element(self):
+        from PySide6.QtWidgets import QMenu
+        w = self.window
+        self.drive()
+        w.parking_lot_action.trigger()
+        w._parking_clicked(0.0, 30.0)
+        w._parking_clicked(20.0, 30.0)
+        w.sketch_actions["line"].trigger()
+        w._sketch_clicked(0.0, 50.0)
+        w._sketch_clicked(9.0, 50.0)
+        w.cancel_sketch_tool()
+        seen = {}
+        lot_item = next(i for i in w.parking_items if i.flags() & i.GraphicsItemFlag.ItemIsSelectable)
+        waypoint = next(i for i in w.view.scene.items() if type(i).__name__ == "WaypointItem")
+        for item in (w.route_line_item, waypoint, lot_item, w.sketch_items[0]):
+            menu = w.show_context_menu(item, QPointF(0, 0).toPoint(), run=False)
+            seen[len(seen)] = [a.text() for a in menu.actions() if a.text()]
+        self.assertIn("Delete path", seen[0])
+        self.assertIn("Delete waypoint", seen[1])
+        self.assertIn("Add row across the driveway", seen[2])
+        self.assertIn("Delete line", seen[3])
+
+    def test_pinned_steering_has_a_fixed_height(self):
+        w = self.window
+        w.pin_steering_action.setChecked(True)
+        w._fit_pinned_steering()
+        self.assertEqual(w.steering_dock.minimumHeight(), w.steering_dock.maximumHeight())
 
     def test_light_mode_recolours_the_interface_and_drawing(self):
         from openarchsp import theme

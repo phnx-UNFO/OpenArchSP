@@ -12,6 +12,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openarchsp.parking import EnvelopeTemplate, ParkingLot
+from openarchsp.sketch import SketchElement
 from openarchsp.vehicle_kinematics import (
     CombinationGeometry, SimulationResult, lead_in_route, simulate_route
 )
@@ -155,6 +156,7 @@ class Project:
     site: dict | None = None
     boundary_handles: list[str] = field(default_factory=list)
     hidden_handles: list[str] = field(default_factory=list)
+    sketch: list = field(default_factory=list)
 
 
 def save_project(target: Path, background: Path, project: Project) -> None:
@@ -182,6 +184,8 @@ def save_project(target: Path, background: Path, project: Project) -> None:
         manifest["boundary_handles"] = sorted(project.boundary_handles)
     if project.hidden_handles:
         manifest["hidden_handles"] = sorted(project.hidden_handles)
+    if project.sketch:
+        manifest["sketch"] = [element.to_dict() for element in project.sketch]
     if project.envelope_templates:
         manifest["envelope_templates"] = [t.to_dict() for t in project.envelope_templates]
     # Replace only after both members have been written successfully.
@@ -289,6 +293,13 @@ def load_project(source: Path, background: Path) -> Project:
         envelope_templates = [EnvelopeTemplate.from_dict(t) for t in raw_templates]
     except (KeyError, TypeError) as error:
         raise ValueError("Invalid parking lot.") from error
+    raw_sketch = data.get("sketch", [])
+    if not isinstance(raw_sketch, list):
+        raise ValueError("Invalid sketch lines.")
+    try:
+        sketch = [SketchElement.from_dict(element) for element in raw_sketch]
+    except (KeyError, TypeError) as error:
+        raise ValueError("Invalid sketch line.") from error
     site = data.get("site")
     if site is not None and (not isinstance(site, dict) or not all(isinstance(v, str) for v in site.values())):
         raise ValueError("Invalid site location.")
@@ -300,4 +311,4 @@ def load_project(source: Path, background: Path) -> Project:
         handles[key] = value
     return Project(paths, data["active_id"], units, vehicles, geometries, display, clearance_layers,
                    snapshot_frame, parking_lots, envelope_templates, site,
-                   handles["boundary_handles"], handles["hidden_handles"])
+                   handles["boundary_handles"], handles["hidden_handles"], sketch)

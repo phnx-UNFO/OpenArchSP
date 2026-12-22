@@ -908,3 +908,119 @@ class SnapshotFrameItem(QGraphicsRectItem):
         # Keep the geometry in the rectangle itself, at zero offset.
         self.set_drawing_rect(self.drawing_rect())
         self.changed(self.drawing_rect(), False)
+
+
+class HitPathItem(QGraphicsPathItem):
+    """A drawn line that is easy to click: its pick area is a few screen pixels wide.
+
+    When selected it is drawn with a wider, brighter halo instead of Qt's
+    dashed selection box.
+    """
+
+    HIT_PX = 6.0
+
+    def __init__(self, path: QPainterPath, tag: str | None = None) -> None:
+        super().__init__(path)
+        if tag:
+            self.setData(1, tag)
+
+    def _scene_per_pixel(self) -> float:
+        scene = self.scene()
+        views = scene.views() if scene is not None else []
+        if not views:
+            return 1.0
+        scale = abs(views[0].transform().m11()) or 1.0
+        return 1.0 / scale
+
+    def boundingRect(self) -> QRectF:
+        margin = self.HIT_PX * self._scene_per_pixel() * 2
+        return self.path().controlPointRect().adjusted(-margin, -margin, margin, margin)
+
+    def shape(self) -> QPainterPath:
+        stroker = QPainterPathStroker()
+        stroker.setWidth(self.HIT_PX * 2 * self._scene_per_pixel())
+        shape = stroker.createStroke(self.path())
+        if self.brush().style() != Qt.BrushStyle.NoBrush:
+            shape.addPath(self.path())
+        return shape
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        if self.isSelected():
+            halo = QPen(theme.tone("#ffd166"))
+            halo.setCosmetic(True)
+            halo.setWidthF(max(4.0, self.pen().widthF() + 3.0))
+            painter.save()
+            painter.setOpacity(0.55)
+            painter.setPen(halo)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(self.path())
+            painter.restore()
+        painter.setPen(self.pen())
+        painter.setBrush(self.brush())
+        painter.drawPath(self.path())
+
+
+class GripItem(QGraphicsPathItem):
+    """A screen-sized stretch point or button on a drawn element.
+
+    ``callback(role, scene_point, live)`` gets every drag step with live set,
+    then the release with live cleared. A click without dragging sends just
+    the release.
+    """
+
+    SHAPES = ("square", "arrow", "plus")
+
+    def __init__(self, role: str, kind: str, scene_point: QPointF, callback, tooltip: str = "",
+                 angle_deg: float = 0.0, color: str = "#70b7d3") -> None:
+        super().__init__()
+        self.role = role
+        self.callback = callback
+        path = QPainterPath()
+        if kind == "plus":
+            path.addEllipse(QPointF(0, 0), 9, 9)
+            path.moveTo(-5, 0)
+            path.lineTo(5, 0)
+            path.moveTo(0, -5)
+            path.lineTo(0, 5)
+            self.setBrush(QColor("#22313a"))
+        elif kind == "arrow":
+            # A small double-headed stretch mark.
+            path.moveTo(-9, 0)
+            path.lineTo(-3, -5)
+            path.lineTo(-3, 5)
+            path.closeSubpath()
+            path.moveTo(9, 0)
+            path.lineTo(3, -5)
+            path.lineTo(3, 5)
+            path.closeSubpath()
+            self.setBrush(QColor(color))
+        else:
+            path.addRect(-5, -5, 10, 10)
+            self.setBrush(QColor(color))
+        self.setPath(path)
+        pen = QPen(QColor("#f2f4f5"))
+        pen.setCosmetic(True)
+        pen.setWidthF(1.4 if kind == "plus" else 1.0)
+        self.setPen(pen)
+        self.setRotation(angle_deg)
+        self.setPos(scene_point)
+        self.setZValue(140)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if kind == "plus" else Qt.CursorShape.SizeAllCursor)
+        self.setToolTip(tooltip)
+        self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
+        self._moved = False
+
+    def mousePressEvent(self, event) -> None:
+        self._moved = False
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        self._moved = True
+        self.setPos(event.scenePos())
+        self.callback(self.role, event.scenePos(), True)
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self.callback(self.role, event.scenePos() if self._moved else self.pos(), False)
+        event.accept()

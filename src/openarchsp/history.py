@@ -38,6 +38,7 @@ class EditorState:
     site: tuple | None = None
     boundaries: frozenset = frozenset()
     hidden: frozenset = frozenset()
+    sketch: tuple = ()
 
 
 class EditCommand(QUndoCommand):

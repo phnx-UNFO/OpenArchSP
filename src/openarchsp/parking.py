@@ -76,6 +76,9 @@ class ParkingLot:
     aisle_m: float = 5.8
     side: int = 1                   # +1 bays to the left of start→end, -1 to the right
     envelope: DesignEnvelope = field(default_factory=DesignEnvelope)
+    opposite: bool = False          # a second row of bays across the driveway
+    drive_start_m: float = 0.0      # driveway run past the first bay
+    drive_end_m: float = 0.0        # driveway run past the last bay
 
     @staticmethod
     def new(start: Point, end: Point, layout: str = NINETY, angle_deg: float = 90.0) -> "ParkingLot":
@@ -100,6 +103,9 @@ class ParkingLot:
             float(values.get("angle_deg", 90.0)), float(values.get("bay_width_m", 2.4)),
             float(values.get("bay_length_m", 5.4)), float(values.get("aisle_m", 5.8)),
             1 if int(values.get("side", 1)) >= 0 else -1, envelope,
+            bool(values.get("opposite", False)),
+            max(0.0, float(values.get("drive_start_m", 0.0))),
+            max(0.0, float(values.get("drive_end_m", 0.0))),
         )
         if lot.layout not in LAYOUTS:
             raise ValueError("Invalid parking layout.")
@@ -109,7 +115,14 @@ class ParkingLot:
 
     def frozen(self) -> tuple:
         return (self.id, self.start, self.end, self.layout, self.angle_deg, self.bay_width_m,
-                self.bay_length_m, self.aisle_m, self.side, self.envelope)
+                self.bay_length_m, self.aisle_m, self.side, self.envelope, self.opposite,
+                self.drive_start_m, self.drive_end_m)
+
+    def pitch_m(self) -> float:
+        """Distance along the row taken by one bay."""
+        if self.layout == PARALLEL:
+            return self.bay_length_m
+        return self.bay_width_m / max(math.sin(math.radians(max(10.0, min(90.0, self.angle_deg)))), 1e-6)
 
     @staticmethod
     def thaw(state: tuple) -> "ParkingLot":
@@ -121,11 +134,13 @@ class ParkingLot:
 
 @dataclass(frozen=True)
 class LotGeometry:
-    bays: list[list[Point]]          # each bay as 4 corners, drawing units
+    bays: list[list[Point]]          # each bay's outline, drawing units
     envelopes: list[list[Point]]     # design envelope outline per bay
-    aisle: list[Point]               # aisle outline
+    aisle: list[Point]               # driveway outline
     label_at: Point
     label: str
+    grips: dict[str, Point] = field(default_factory=dict)   # stretch points by role
+    count: int = 0                   # bays in one row
 
 
 def _row_frame(lot: ParkingLot):
@@ -138,11 +153,74 @@ def _row_frame(lot: ParkingLot):
     return length, (ux, uy), (nx, ny)
 
 
-def lot_geometry(lot: ParkingLot, units_per_metre: float) -> LotGeometry | None:
-    """Bays, envelopes and aisle of a lot.
+def fig52_outline(at, W: float, L: float) -> list[Point]:
+    """AS/NZS 2890.1 Figure 5.2 design envelope round a parked B85 car.
 
-    The picked line is the aisle edge of the bays (the open end). Bays extend
-    away from it on ``side``; the aisle lies on the other side.
+    ``at(w, d)`` maps a point ``w`` across the bay (0 at one side line, W at
+    the other) and ``d`` into it (0 at the aisle, L at the closed end) to the
+    drawing. Dimensions in metres, after the figure: 0.75 m flare at the
+    aisle out to 0.3 m past the side lines, a 1.9 m door zone 0.3 m past the
+    side lines from 1.75 m to 3.65 m off the closed end, and the front 1.2 m
+    narrowed to the car: 2.0 m wide, then 1.9 m wide for the last 0.3 m.
+    """
+    c, half = W / 2, W / 2
+    door_far, door_near = max(0.0, L - 3.65), max(0.0, L - 1.75)
+    nose, tip = max(0.0, L - 1.2), max(0.0, L - 0.3)
+    flare = min(0.75, door_far)
+    right = [
+        (c + half + 0.3, 0.0), (c + half, flare), (c + half, door_far), (c + half + 0.3, door_far),
+        (c + half + 0.3, door_near), (c + half, door_near), (c + half, nose), (c + 1.0, nose),
+        (c + 1.0, tip), (c + 0.95, tip), (c + 0.95, L),
+    ]
+    left = [(2 * c - w, d) for w, d in reversed(right)]
+    return [at(w, d) for w, d in right + left]
+
+
+def _row_bays(lot: ParkingLot, s: float, origin: Point, u, n, count: int):
+    """Bays and envelopes of one row starting at ``origin``; n points into the bays."""
+    ux, uy = u
+    nx, ny = n
+    x0, y0 = origin
+    env = lot.envelope
+    bays, envelopes = [], []
+    if lot.layout == PARALLEL:
+        L, W, c = lot.bay_length_m, lot.bay_width_m, env.parallel_clearance_m
+        for i in range(count):
+            bx, by = x0 + ux * i * L * s, y0 + uy * i * L * s
+
+            def at(a, d, bx=bx, by=by):
+                return (bx + (ux * a + nx * d) * s, by + (uy * a + ny * d) * s)
+
+            bays.append([at(0, 0), at(L, 0), at(L, W), at(0, W)])
+            envelopes.append([at(-c, -c), at(L + c, -c), at(L + c, W + c), at(-c, W + c)])
+        return bays, envelopes
+    theta = math.radians(max(10.0, min(90.0, lot.angle_deg)))
+    sin_t, cos_t = math.sin(theta), math.cos(theta)
+    ax, ay = ux * cos_t + nx * sin_t, uy * cos_t + ny * sin_t      # into the bay
+    wx, wy = ux * sin_t - nx * cos_t, uy * sin_t - ny * cos_t      # across the bay
+    W, L = lot.bay_width_m, lot.bay_length_m
+    pitch = W / sin_t
+    shift = W * cos_t / sin_t
+    for i in range(count):
+        bx, by = x0 + ux * i * pitch * s, y0 + uy * i * pitch * s
+        Ax, Ay = bx + ax * shift * s, by + ay * shift * s
+
+        def at(w, d, Ax=Ax, Ay=Ay):
+            return (Ax + (wx * w + ax * d) * s, Ay + (wy * w + ay * d) * s)
+
+        bays.append([(bx, by), at(W, 0), at(W, L), at(0, L), at(0, 0)] if shift > 1e-9
+                    else [at(0, 0), at(W, 0), at(W, L), at(0, L)])
+        envelopes.append(fig52_outline(at, W, L))
+    return bays, envelopes
+
+
+def lot_geometry(lot: ParkingLot, units_per_metre: float) -> LotGeometry | None:
+    """Bays, envelopes, driveway and stretch points of a lot.
+
+    The picked line is the aisle edge of the bays (their open end). Bays fill
+    it on ``side``; the driveway runs alongside on the other side, as long as
+    the row of bays plus any stretch past either end. With ``opposite`` a
+    second row faces the first across the driveway.
     """
     frame = _row_frame(lot)
     if frame is None:
@@ -150,59 +228,45 @@ def lot_geometry(lot: ParkingLot, units_per_metre: float) -> LotGeometry | None:
     length, (ux, uy), (nx, ny) = frame
     s = units_per_metre
     x0, y0 = lot.start
-    env = lot.envelope
-    bays: list[list[Point]] = []
-    envelopes: list[list[Point]] = []
-    if lot.layout == PARALLEL:
-        count = int(length / s / lot.bay_length_m + 1e-9)
-        for i in range(count):
-            bx, by = x0 + ux * i * lot.bay_length_m * s, y0 + uy * i * lot.bay_length_m * s
-
-            def at(a, d, bx=bx, by=by):
-                return (bx + (ux * a + nx * d) * s, by + (uy * a + ny * d) * s)
-
-            L, W, c = lot.bay_length_m, lot.bay_width_m, env.parallel_clearance_m
-            bays.append([at(0, 0), at(L, 0), at(L, W), at(0, W)])
-            envelopes.append([at(-c, -c), at(L + c, -c), at(L + c, W + c), at(-c, W + c)])
-    else:
-        theta = math.radians(max(10.0, min(90.0, lot.angle_deg)))
-        sin_t, cos_t = math.sin(theta), math.cos(theta)
-        ax, ay = ux * cos_t + nx * sin_t, uy * cos_t + ny * sin_t      # into the bay
-        wx, wy = ux * sin_t - nx * cos_t, uy * sin_t - ny * cos_t      # across the bay
-        W, L = lot.bay_width_m, lot.bay_length_m
-        pitch = W / sin_t
-        shift = W * cos_t / sin_t
-        count = int(length / s / pitch + 1e-9)
-        for i in range(count):
-            bx, by = x0 + ux * i * pitch * s, y0 + uy * i * pitch * s
-            # A: corner of the W × L rectangle on the first stall line.
-            Ax, Ay = bx + ax * shift * s, by + ay * shift * s
-
-            def at(w, d, Ax=Ax, Ay=Ay):
-                return (Ax + (wx * w + ax * d) * s, Ay + (wy * w + ay * d) * s)
-
-            start = (bx, by)
-            bays.append([start, at(W, 0), at(W, L), at(0, L), at(0, 0)] if shift > 1e-9
-                        else [at(0, 0), at(W, 0), at(W, L), at(0, L)])
-            # Fig 5.2: the whole bay rectangle less side pockets near the closed end.
-            p0 = L - env.pocket_start_m - env.pocket_length_m
-            p1 = L - env.pocket_start_m
-            k = env.pocket_depth_m
-            envelopes.append([
-                at(0, 0), at(W, 0), at(W, p0), at(W - k, p0), at(W - k, p1), at(W, p1),
-                at(W, L), at(0, L), at(0, p1), at(k, p1), at(k, p0), at(0, p0),
-            ])
-    aisle_far = lot.aisle_m
+    pitch = lot.pitch_m()
+    count = int(length / s / pitch + 1e-9)
+    bays, envelopes = _row_bays(lot, s, lot.start, (ux, uy), (nx, ny), count)
+    if lot.opposite:
+        far = (x0 - nx * lot.aisle_m * s, y0 - ny * lot.aisle_m * s)
+        more_bays, more_envelopes = _row_bays(lot, s, far, (ux, uy), (-nx, -ny), count)
+        bays += more_bays
+        envelopes += more_envelopes
 
     def row(a, d):
         return (x0 + (ux * a - nx * d) * s, y0 + (uy * a - ny * d) * s)
 
-    total = length / s
-    aisle = [row(0, 0), row(total, 0), row(total, aisle_far), row(0, aisle_far)]
-    mid = row(total / 2, aisle_far / 2)
+    run = count * pitch
+    a0, a1 = -lot.drive_start_m, run + lot.drive_end_m
+    aisle = [row(a0, 0), row(a1, 0), row(a1, lot.aisle_m), row(a0, lot.aisle_m)]
+    mid = row(run / 2, lot.aisle_m / 2)
     name = LAYOUTS[lot.layout] if lot.layout != ANGLED else f"{lot.angle_deg:.0f}° bays"
-    label = f"{len(bays)} × {name} · aisle {lot.aisle_m:.1f} m"
-    return LotGeometry(bays, envelopes, aisle, mid, label)
+    rows = 2 if lot.opposite else 1
+    label = f"{count * rows} × {name} · driveway {lot.aisle_m:.1f} m"
+    beyond = lot.aisle_m + (lot.bay_length_m if lot.opposite and lot.layout != PARALLEL
+                            else lot.bay_width_m if lot.opposite else 0.0) + 1.2
+    grips = {
+        "start": row(0, 0), "end": row(run, 0),
+        "drive_start": row(a0, lot.aisle_m / 2), "drive_end": row(a1, lot.aisle_m / 2),
+        "plus": row(run / 2, beyond),
+    }
+    return LotGeometry(bays, envelopes, aisle, mid, label, grips, count)
+
+
+def snap_lot_end(lot: ParkingLot, units_per_metre: float) -> ParkingLot:
+    """Move the end point onto the last whole bay, keeping at least one bay."""
+    frame = _row_frame(lot)
+    if frame is None:
+        return lot
+    length, (ux, uy), _n = frame
+    pitch = lot.pitch_m()
+    count = max(1, int(length / units_per_metre / pitch + 1e-9))
+    run = count * pitch * units_per_metre
+    return lot.copy(end=(lot.start[0] + ux * run, lot.start[1] + uy * run))
 
 
 @dataclass
@@ -267,13 +331,9 @@ def template_geometry(template: EnvelopeTemplate, units_per_metre: float):
         d -= L / 2
         return (cx + (wx * w + ax * d) * s, cy + (wy * w + ay * d) * s)
 
-    env = template.envelope
-    p0 = L - env.pocket_start_m - env.pocket_length_m
-    p1 = L - env.pocket_start_m
-    k = env.pocket_depth_m
     bay = [at(0, 0), at(W, 0), at(W, L), at(0, L)]
-    outline = [at(0, 0), at(W, 0), at(W, p0), at(W - k, p0), at(W - k, p1), at(W, p1),
-               at(W, L), at(0, L), at(0, p1), at(k, p1), at(k, p0), at(0, p0)]
+    # Figure 5.2 works from the aisle end; ``at`` here counts d from the open end too.
+    outline = fig52_outline(at, W, L)
     # Arrow points into the bay (the way the car drives in).
     arrow = [at(W / 2, L * 0.62), at(W / 2 - 0.35, L * 0.45), at(W / 2 - 0.12, L * 0.45),
              at(W / 2 - 0.12, L * 0.25), at(W / 2 + 0.12, L * 0.25), at(W / 2 + 0.12, L * 0.45),

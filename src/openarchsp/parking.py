@@ -50,14 +50,10 @@ def default_bay(layout: str) -> tuple[float, float]:
 class DesignEnvelope:
     """Clear zone around a parked car (AS/NZS 2890.1 Figure 5.2).
 
-    Columns and walls may stand only in the two side pockets left outside it,
-    a zone measured from the closed (front) end of the bay. Distances are in
-    metres. Confirm them against the standard for the user class in use.
+    Distances are in metres. Confirm them against the standard for the user
+    class in use.
     """
 
-    pocket_start_m: float = 0.75   # from the closed end
-    pocket_length_m: float = 1.0
-    pocket_depth_m: float = 0.25   # into the bay from each side line
     parallel_clearance_m: float = 0.3  # parallel bays: clear margin all round
 
     def to_dict(self) -> dict:
@@ -255,6 +251,23 @@ def lot_geometry(lot: ParkingLot, units_per_metre: float) -> LotGeometry | None:
         "plus": row(run / 2, beyond),
     }
     return LotGeometry(bays, envelopes, aisle, mid, label, grips, count)
+
+
+def snap_direction(origin: Point, point: Point, step_deg: float, keep_deg: float | None = None) -> Point:
+    """``point`` moved onto the nearest ``step_deg`` direction from ``origin``.
+
+    ``keep_deg`` is one more direction to hold to, such as a row's present one.
+    """
+    dx, dy = point[0] - origin[0], point[1] - origin[1]
+    if math.hypot(dx, dy) < 1e-12:
+        return point
+    angle = math.degrees(math.atan2(dy, dx))
+    snapped = round(angle / step_deg) * step_deg
+    if keep_deg is not None and abs((angle - keep_deg + 180.0) % 360.0 - 180.0) <= abs(angle - snapped):
+        snapped = keep_deg
+    ux, uy = math.cos(math.radians(snapped)), math.sin(math.radians(snapped))
+    along = dx * ux + dy * uy
+    return origin[0] + ux * along, origin[1] + uy * along
 
 
 def snap_lot_end(lot: ParkingLot, units_per_metre: float) -> ParkingLot:

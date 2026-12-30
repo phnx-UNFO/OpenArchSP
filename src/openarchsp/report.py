@@ -10,13 +10,11 @@ Word document.
 
 from __future__ import annotations
 
-import datetime
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QMarginsF, QPointF, QRectF, QSizeF, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QPen, QPolygonF, QTextOption
+from PySide6.QtGui import QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QPen, QTextOption
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -29,7 +27,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QGroupBox,
-    QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
@@ -75,7 +72,10 @@ PARKING_CLASSES = (
 
 CONFORMING = "Conforming"
 NON_CONFORMING = "Non-conforming"
-GREEN, RED = "#2f7d4f", "#b3262e"
+NOT_ASSESSED = "Not assessed"
+GREEN, RED, GREY = "#2f7d4f", "#b3262e", "#5d6a72"
+STATUS_COLORS = {CONFORMING: GREEN, NON_CONFORMING: RED, NOT_ASSESSED: GREY}
+VEHICLE_COLOR = "#1f4e79"
 FORWARD_COLOR, REVERSE_COLOR = "#d35400", "#b38f00"
 ENVELOPE_COLOR, LIMIT_COLOR = "#e07a2e", "#f5b27a"
 
@@ -93,11 +93,8 @@ class PathFindings:
     sequence: str
     length_m: float | None
     boundary_gap_m: float | None
-    boundary_crossed: bool
-    lines_crossed: int
-    line_gap_m: float | None
-    has_reverse: bool
-    has_forward: bool
+    boundary_marked: bool
+    lines_crossed: int                  # boundary lines the swept body crosses
     image: QImage | None = None
     key: list[str] = field(default_factory=list)
     include: bool = True
@@ -105,22 +102,37 @@ class PathFindings:
     heading: str = ""
     findings: str = ""
     complete: bool = True
+    suggested: tuple = ()
+
+    @property
+    def boundary_crossed(self) -> bool:
+        return self.lines_crossed > 0
+
+    def suggest(self, options: "ReportOptions") -> None:
+        """Fill in the status, heading and findings from the measurements."""
+        self.status, self.heading = self.suggested_status(options)
+        self.findings = self.suggested_findings(options)
+        self.suggested = (self.status, self.heading, self.findings)
+
+    def edited(self) -> bool:
+        """The user changed the suggested status, heading or findings."""
+        return (self.status, self.heading, self.findings) != self.suggested
 
     def rows(self, options: "ReportOptions") -> list[tuple[str, str]]:
         def metres(value):
             return "—" if value is None else f"{value:.2f} m"
 
-        boundary = ("No boundary marked" if self.boundary_gap_m is None and not self.boundary_crossed
+        measured = self.boundary_gap_m is not None
+        boundary = ("No boundary marked" if not self.boundary_marked else "Not measured" if not measured
                     else "Crosses the boundary" if self.boundary_crossed else metres(self.boundary_gap_m))
-        lines = ("No lines crossed" if self.lines_crossed == 0
+        lines = ("—" if not measured else "No lines crossed" if not self.lines_crossed
                  else f"{self.lines_crossed} line{'s' if self.lines_crossed != 1 else ''} crossed")
         rows = [
             ("Design vehicle", self.vehicle),
             ("Quantity of moves", f"{self.moves} ({self.sequence})" if self.sequence else str(self.moves)),
             ("Moves allowed", f"{options.max_moves} per manoeuvre"),
             ("Distance to nearest boundary", boundary),
-            ("Drawing lines crossed", lines),
-            ("Closest body gap to drawing lines", metres(self.line_gap_m)),
+            ("Boundary lines crossed", lines),
             ("Test clearance", f"{options.test_gap_m:.2f} m"),
         ]
         if self.length_m is not None:
@@ -130,20 +142,18 @@ class PathFindings:
         return rows
 
     def suggested_status(self, options: "ReportOptions") -> tuple[str, str]:
-        """(status, heading) the measurements point to."""
-        problems = []
-        if self.moves > options.max_moves:
-            problems.append("MOVEMENT COUNT")
-        if self.boundary_crossed or (self.boundary_gap_m is not None and self.boundary_gap_m < options.test_gap_m):
-            problems.append("BOUNDARY CLEARANCE")
-        if self.lines_crossed:
-            problems.append("LINES CROSSED")
-        elif self.line_gap_m is not None and self.line_gap_m < options.test_gap_m:
-            problems.append("BODY CLEARANCE")
-        if not self.complete:
-            problems.append("PATH NOT COMPLETED")
-        if problems:
-            return NON_CONFORMING, "NON-CONFORMING - " + " AND ".join(problems)
+        """(status, heading) the measurements point to.
+
+        Only crossing a marked boundary makes a path non-conforming. Without a
+        boundary, or when the path could not be driven to its end, there is
+        nothing to conform to yet, so the path is not assessed.
+        """
+        if self.boundary_crossed:
+            return NON_CONFORMING, "NON-CONFORMING - BOUNDARY CROSSED"
+        if not self.boundary_marked:
+            return NOT_ASSESSED, "NOT ASSESSED - NO BOUNDARY MARKED"
+        if not self.complete or self.boundary_gap_m is None:
+            return NOT_ASSESSED, "NOT ASSESSED - PATH NOT COMPLETED"
         return CONFORMING, "CONFORMING MANOEUVRE"
 
     def suggested_findings(self, options: "ReportOptions") -> str:
@@ -151,19 +161,23 @@ class PathFindings:
                  f"movement{'s' if self.moves != 1 else ''}"
                  + (f" ({self.sequence})" if self.sequence and self.moves > 1 else "") + "."]
         if self.boundary_crossed:
-            parts.append("The swept body crosses the marked site boundary.")
+            parts.append(f"The swept body crosses {self.lines_crossed} marked boundary "
+                         f"line{'s' if self.lines_crossed != 1 else ''}.")
         elif self.boundary_gap_m is not None:
-            parts.append(f"The swept body stays {self.boundary_gap_m:.2f} m clear of the nearest marked boundary.")
-        if self.lines_crossed:
-            parts.append(f"It crosses {self.lines_crossed} line{'s' if self.lines_crossed != 1 else ''} "
-                         "of the drawing underlay.")
-        elif self.line_gap_m is not None:
-            parts.append(f"It crosses no underlay lines; the closest body gap is {self.line_gap_m:.2f} m.")
+            parts.append("No lines crossed: the swept body " + (
+                "touches the nearest marked boundary." if self.boundary_gap_m < 0.005 else
+                f"stays {self.boundary_gap_m:.2f} m clear of the nearest marked boundary."))
+            if self.boundary_gap_m < options.test_gap_m:
+                parts.append(f"Note: this is less than the {options.test_gap_m:.2f} m test clearance.")
         if self.moves > options.max_moves:
-            parts.append(f"This exceeds the {options.max_moves} movements allowed per manoeuvre.")
-        status, _ = self.suggested_status(options)
-        parts.append("The manoeuvre conforms." if status == CONFORMING else "The manoeuvre does not conform.")
-        return " ".join(parts)
+            parts.append(f"Note: this is more than the {options.max_moves} movements allowed per manoeuvre.")
+        if not self.complete:
+            parts.append("The vehicle could not follow the path to its end.")
+        if not self.boundary_marked:
+            parts.append("No site boundary is marked, so conformance has not been assessed.")
+        parts.append({CONFORMING: "The manoeuvre conforms.", NON_CONFORMING: "The manoeuvre does not conform.",
+                      NOT_ASSESSED: ""}[self.suggested_status(options)[0]])
+        return " ".join(p for p in parts if p)
 
 
 @dataclass
@@ -226,8 +240,9 @@ KEY_STYLES = {
     "Reverse movement": (REVERSE_COLOR, Qt.PenStyle.SolidLine, 1.0),
     "Vehicle body swept envelope": (ENVELOPE_COLOR, Qt.PenStyle.SolidLine, 0.5),
     "Body plus test clearance": (LIMIT_COLOR, Qt.PenStyle.SolidLine, 0.5),
-    "Site boundary": ("#e24a4a", Qt.PenStyle.DashLine, 0.6),
-    "Sketch lines": ("#3a8fcf", Qt.PenStyle.SolidLine, 0.4),
+    "Vehicle at full stops": (VEHICLE_COLOR, Qt.PenStyle.SolidLine, 0.8),
+    "Site boundary": ("#e24a4a", Qt.PenStyle.SolidLine, 0.8),
+    "Drawn lines": ("#3a8fcf", Qt.PenStyle.SolidLine, 0.4),
     "Parking bays": ("#7a848c", Qt.PenStyle.SolidLine, 0.4),
     "Design envelope (AS/NZS 2890.1 Fig 5.2)": ("#e8a33d", Qt.PenStyle.DashLine, 0.4),
 }
@@ -251,8 +266,6 @@ def draw_page(painter: QPainter, rect: QRectF, options: ReportOptions, path: Pat
     pg.text(12, 28.5, 160, 6, f"{path.name.upper()}  |  {path.moves} movement{'s' if path.moves != 1 else ''}"
             + (f" ({path.sequence})" if path.sequence else ""), 8, True, "#26323a", wrap=False)
     box = pg.r(12, 35, 160, 112)
-    painter.setPen(QPen(QColor("#c9d0d5"), 0.25 * pg.k))
-    painter.drawRect(box)
     if path.image is not None and not path.image.isNull():
         image = path.image
         scale = min(box.width() / image.width(), box.height() / image.height())
@@ -260,12 +273,16 @@ def draw_page(painter: QPainter, rect: QRectF, options: ReportOptions, path: Pat
         target = QRectF(box.center().x() - size.width() / 2, box.center().y() - size.height() / 2,
                         size.width(), size.height())
         painter.drawImage(target, image)
+    painter.setPen(QPen(QColor("#c9d0d5"), 0.25 * pg.k))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRect(box)
     # Banner, findings and measured table.
     banner = pg.r(180, 28.5, 105, 11)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor(GREEN if path.status == CONFORMING else RED))
+    painter.setBrush(QColor(STATUS_COLORS.get(path.status, GREY)))
     painter.drawRoundedRect(banner, 1.2 * pg.k, 1.2 * pg.k)
-    pg.text(184, 31.3, 99, 7, path.heading or path.status.upper(), 8, True, "white", wrap=False)
+    pg.text(184, 28.5, 99, 11, path.heading or path.status.upper(), 8, True, "white",
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, wrap=False)
     y = 43.5
     pg.text(180, y, 105, 5, "FINDING", 6.8, True, "#5d6a72")
     y += 5
@@ -288,16 +305,17 @@ def draw_page(painter: QPainter, rect: QRectF, options: ReportOptions, path: Pat
     painter.setPen(QPen(QColor("#d5dade"), 0.25 * pg.k))
     painter.setBrush(QColor("#f6f7f8"))
     painter.drawRoundedRect(key_box, 1.5 * pg.k, 1.5 * pg.k)
-    pg.text(16, 154, 15, 5, "KEY", 8, True, "#22313a")
-    x = 30
+    pg.text(16, 152.4, 15, 5, "KEY", 8, True, "#22313a")
+    x, y = 30, 152.6
     for entry in path.key:
         color, style, width = KEY_STYLES.get(entry, ("#7a848c", Qt.PenStyle.SolidLine, 0.4))
-        pg.line(x, 156.5, x + 9, 156.5, color, width, style)
-        pg.text(x + 11, 154.4, 80, 5, entry, 6.8, False, "#26323a", wrap=False)
         painter.setFont(pg.font(6.8))
-        x += 11 + painter.fontMetrics().horizontalAdvance(entry) / pg.k + 7
-        if x > 260:
-            break
+        needed = 11 + painter.fontMetrics().horizontalAdvance(entry) / pg.k
+        if x + needed > 281:
+            x, y = 30, y + 4.2      # a second row
+        pg.line(x, y + 2.1, x + 9, y + 2.1, color, width, style)
+        pg.text(x + 11, y, 80, 5, entry, 6.8, False, "#26323a", wrap=False)
+        x += needed + 7
     pg.text(16, 161, 265, 5, f"DESIGN VEHICLE  {path.vehicle_details}", 6.8, False, "#26323a", wrap=False)
     pg.text(16, 165.5, 265, 5, f"DESIGN TURNING RADIUS  {path.turning_radius}", 6.8, False, "#26323a", wrap=False)
     pg.text(16, 171, 60, 5, "METHOD AND LIMITS", 6.8, True, "#5d6a72")
@@ -420,7 +438,7 @@ def save_docx(target: Path, options: ReportOptions, paths: list[PathFindings]) -
                 left.add_paragraph().add_run().add_picture(str(picture), width=Mm(155))
             banner = right.add_table(rows=1, cols=1)
             cell = banner.rows[0].cells[0]
-            shade(cell, GREEN if path.status == CONFORMING else RED)
+            shade(cell, STATUS_COLORS.get(path.status, GREY))
             run(cell.paragraphs[0], path.heading or path.status.upper(), 9, True, "ffffff")
             run(right.add_paragraph(), "FINDING", 7.5, True, "5d6a72")
             run(right.add_paragraph(), path.findings, 9)
@@ -490,7 +508,7 @@ class _PathTab(QWidget):
         layout.addWidget(self.include)
         form = QFormLayout()
         self.status = QComboBox()
-        self.status.addItems([CONFORMING, NON_CONFORMING])
+        self.status.addItems([CONFORMING, NON_CONFORMING, NOT_ASSESSED])
         self.status.setCurrentText(findings.status)
         self.heading = QLineEdit(findings.heading)
         self.heading.setPlaceholderText("Banner heading, e.g. NON-CONFORMING - ENTRY MOVEMENT COUNT")
@@ -520,9 +538,10 @@ class _PathTab(QWidget):
 
     def _status_changed(self, status: str) -> None:
         heading = self.heading.text()
-        if not heading or heading.startswith(("CONFORMING", "NON-CONFORMING")):
-            self.heading.setText("CONFORMING MANOEUVRE" if status == CONFORMING else
-                                 heading if heading.startswith("NON-CONFORMING") else "NON-CONFORMING MANOEUVRE")
+        if not heading or heading.startswith(("CONFORMING", "NON-CONFORMING", "NOT ASSESSED")):
+            if not heading.startswith(status.upper()):
+                self.heading.setText({CONFORMING: "CONFORMING MANOEUVRE", NON_CONFORMING: "NON-CONFORMING MANOEUVRE",
+                                      NOT_ASSESSED: "NOT ASSESSED"}[status])
 
     def suggest(self, options: ReportOptions) -> None:
         status, heading = self.findings.suggested_status(options)
@@ -713,7 +732,6 @@ class ReportDialog(QDialog):
         except Exception as error:  # noqa: BLE001 - shown to the user
             QMessageBox.critical(self, "Could not save the report", str(error))
             return
-        self.saved_to = target
         QMessageBox.information(self, "Analysis report", f"Saved {target.name}")
 
     def print_report(self) -> None:

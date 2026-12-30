@@ -295,11 +295,11 @@ def load_project(source: Path, background: Path) -> Project:
         raise ValueError("Invalid parking lot.") from error
     raw_sketch = data.get("sketch", [])
     if not isinstance(raw_sketch, list):
-        raise ValueError("Invalid sketch lines.")
+        raise ValueError("Invalid drawn lines.")
     try:
         sketch = [SketchElement.from_dict(element) for element in raw_sketch]
     except (KeyError, TypeError) as error:
-        raise ValueError("Invalid sketch line.") from error
+        raise ValueError("Invalid drawn line.") from error
     site = data.get("site")
     if site is not None and (not isinstance(site, dict) or not all(isinstance(v, str) for v in site.values())):
         raise ValueError("Invalid site location.")

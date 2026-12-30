@@ -150,15 +150,17 @@ class PlacementEditorTests(unittest.TestCase):
     def test_ribbon_tabs_hold_the_tools(self):
         w = self.window
         names = [w.ribbon.tabText(i) for i in range(w.ribbon.count())]
-        self.assertEqual(names, ["Project setup", "Configuration", "Path", "Parking", "Visualisation", "Export"])
+        self.assertEqual(names, ["Settings", "Path", "Site", "Visualisation", "Export"])
         self.assertEqual(w.editor_toolbars, [w.editor_toolbars[0]])
         tabs = {name: w.ribbon_actions(name) for name in w.ribbon_tabs}
-        self.assertNotIn(w.open_action, tabs["Configuration"])
-        self.assertNotIn(w.project_action, tabs["Configuration"])
-        for action in (w.location_action, w.boundaries_action, w.cleanup_action, w.reveal_hidden_action):
-            self.assertIn(action, tabs["Project setup"])
-        for action in (w.vehicle_library_action, w.edit_geometry_action, w.pin_steering_action):
-            self.assertIn(action, tabs["Configuration"])
+        for action in (w.location_action, w.vehicle_library_action, w.edit_geometry_action):
+            self.assertIn(action, tabs["Settings"])
+        for action in (*w.site_mode_actions.values(), w.finish_mode_action, w.discard_mode_action,
+                       w.parking_lot_action, w.design_envelope_action):
+            self.assertIn(action, tabs["Site"])
+        # The panels are in the View menu.
+        for action in (w.vehicle_dock.toggleViewAction(), w.pin_steering_action):
+            self.assertIn(action, w.view_menu.actions())
         self.assertEqual(w.edit_geometry_action.text(), "Edit template")
         self.assertIn(w.draw_action, tabs["Path"])
         self.assertIn(w.copy_path_action, tabs["Path"])
@@ -173,10 +175,10 @@ class PlacementEditorTests(unittest.TestCase):
         # Every group carries a section name; the vehicle section comes first on Path.
         groups = {name: [title for title, _tools in groups] for name, groups in w.ribbon_groups.items()}
         self.assertEqual(groups["Path"], ["Vehicle", "Draw path", "Waypoints", "Paths", "Steering & analysis"])
-        self.assertIn("Draw", groups["Project setup"])
+        self.assertIn("Draw", groups["Site"])
         self.assertIn(w.pick_path_action, tabs["Path"])
         for action in w.sketch_actions.values():
-            self.assertIn(action, tabs["Project setup"])
+            self.assertIn(action, tabs["Site"])
         w.vehicle_combo.setCurrentIndex(2)
         self.assertEqual(w.ribbon_vehicle_combo.currentIndex(), 2)
 
@@ -518,15 +520,15 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertEqual(w.envelope_templates[0].centre, (10.0, 10.0))
 
     def test_location_is_saved_with_the_project(self):
-        from openarchsp.project_setup import LocationDialog
+        from openarchsp.project_setup import LocationDialog, format_lot_plan
         w = self.window
         site = {"country": "Australia", "street": "21 Winifred Avenue", "locality": "Caringbah",
-                "region": "NSW", "postcode": "2229", "lot": ""}
+                "region": "NSW", "postcode": "2229", "lot": "12", "dp": "34567"}
         with patch.object(LocationDialog, "exec", return_value=QDialog.DialogCode.Accepted), \
                 patch.object(LocationDialog, "site", return_value=site):
             w.location_action.trigger()
         self.assertEqual(w.site, site)
-        self.assertIn("Caringbah NSW 2229", w._site_report_lines())
+        self.assertEqual(format_lot_plan(site), "Lot 12 DP 34567")
         w.undo_action.trigger()
         self.assertIsNone(w.site)
         w.redo_action.trigger()
@@ -536,28 +538,161 @@ class PlacementEditorTests(unittest.TestCase):
         w.load_drawing(str(project))
         self.assertEqual(w.site, site)
 
-    def test_boundaries_and_cleanup_pick_underlay_lines(self):
-        from PySide6.QtCore import QRectF
+    def test_location_examples_are_only_placeholders(self):
+        from openarchsp.project_setup import LocationDialog, format_lot_plan, split_lot_plan
+        dialog = LocationDialog(self.window, None)
+        for field in (dialog.street, dialog.lot, dialog.dp):
+            self.assertEqual(field.text(), "")
+            self.assertTrue(field.placeholderText().startswith("e.g. "))
+        dialog.street.setText("5 Test Street")
+        self.assertEqual((dialog.site()["lot"], dialog.site()["dp"]), ("", ""))
+        # Older projects kept the lot and plan in one field.
+        self.assertEqual(split_lot_plan({"lot": "Lot 12 DP 34567"}), ("12", "DP 34567"))
+        self.assertEqual(format_lot_plan({"lot": "Lot 12 DP 34567"}), "Lot 12 DP 34567")
+
+    def visible_groups(self):
+        w = self.window
+        return {title for (tab, title), widgets in w.ribbon_group_widgets.items()
+                if tab == "Site" and not widgets[-1].isHidden()}
+
+    def test_boundary_tool_selects_draws_finishes_and_discards(self):
         w = self.window
         handle = w.background_entities[0][0]
-        w.boundaries_action.trigger()
-        self.assertTrue(w.view.pick_mode)
+        idle = {"Site lines", "Parking lot", "AS 2890.1"}
+        self.assertEqual(self.visible_groups(), idle)
         w.view.resetTransform()
-        w._picked_at(20.0, -20.0)          # on the drawing's diagonal line (scene y is down)
-        self.assertEqual(w._pick_selection, {handle})
-        w.accept_pick_tool()
+        w.boundary_action.trigger()
+        self.assertEqual(self.visible_groups(), {"Site lines", "Mode", "Draw"})
+        self.assertTrue(w.view.pick_mode)
+        w._pick_hovered(20.0, -20.0)       # on the drawing's diagonal line (scene y is down)
+        self.assertEqual(w._pick_hover, ("underlay", handle))
+        self.assertIsNotNone(w._pick_hover_item)
+        w._pick_hovered(20.0, 200.0)
+        self.assertIsNone(w._pick_hover_item)
+        w._picked_at(20.0, -20.0)
         self.assertEqual(w.boundary_handles, {handle})
-        red = [i for i in w.underlay_items if i.pen().color().name() == "#e24a4a"]
-        self.assertTrue(red and red[0].pen().widthF() == 2.0)
-        w.cleanup_action.trigger()
+        w.sketch_actions["line"].trigger()
+        w._sketch_clicked(0.0, 60.0)
+        w._sketch_clicked(30.0, 60.0)
+        self.assertTrue(w.sketch_elements[0].boundary)
+        w.finish_mode_action.trigger()
+        self.assertEqual(self.visible_groups(), idle)
+        self.assertFalse(w.view.busy())
+        # Boundaries are 2 px thicker than the underlay; lines from Draw match it.
+        self.assertEqual([i.pen().widthF() for i in w.underlay_items], [3.0])
+        self.assertEqual(w.sketch_items[0].pen().widthF(), 3.0)
+        w.draw_lines_action.trigger()
+        w._sketch_clicked(0.0, 80.0)
+        w._sketch_clicked(30.0, 80.0)
+        self.assertFalse(w.sketch_elements[1].boundary)
+        self.assertEqual(w.sketch_items[1].pen().widthF(), 1.0)
+        w.discard_mode_action.trigger()
+        self.assertEqual(len(w.sketch_elements), 1)
+        # Discarding Boundary puts back what was selected and unselected.
+        w.boundary_action.trigger()
+        w._picked_at(20.0, -20.0)
+        self.assertEqual(w.boundary_handles, set())
+        w.discard_mode_action.trigger()
+        self.assertEqual(w.boundary_handles, {handle})
+        # Boundary lines that were drawn stay boundaries in the saved project.
+        project = self.folder / "boundary.oasp"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
+            self.assertTrue(w.save_editable_project())
+        w.load_drawing(str(project))
+        self.assertTrue(w.sketch_elements[0].boundary)
+
+    def test_drawn_line_becomes_a_boundary_when_selected(self):
+        w = self.window
+        w.view.resetTransform()
+        w.draw_lines_action.trigger()
+        w._sketch_clicked(0.0, 60.0)
+        w._sketch_clicked(30.0, 60.0)
+        w.finish_site_mode()
+        w.boundary_action.trigger()
+        w._picked_at(15.0, -60.0)
+        self.assertTrue(w.sketch_elements[0].boundary)
+        w._picked_at(15.0, -60.0)
+        self.assertFalse(w.sketch_elements[0].boundary)
+
+    def test_draw_pick_copies_underlay_lines(self):
+        w = self.window
+        w.view.resetTransform()
+        w.draw_lines_action.trigger()
+        w.sketch_actions["pick"].trigger()
+        w._picked_at(20.0, -20.0)
+        self.assertEqual([e.kind for e in w.sketch_elements], ["pick"])
+        self.assertEqual(w.boundary_handles, set())
+        w._pick_escape()                    # stops picking; Draw stays open
+        self.assertEqual(w.site_mode, "draw")
+        self.assertFalse(w.view.busy())
+
+    def test_hide_and_reveal_elements(self):
+        from PySide6.QtCore import QRectF
+        w = self.window
+        w.view.resetTransform()
+        handle = w.background_entities[0][0]
+        self.assertFalse(w.reveal_hidden_action.isEnabled())
+        w.hide_elements_action.trigger()
         w._picked_in(QRectF(-1, -41, 42, 42))
-        w.accept_pick_tool()
-        self.assertEqual(w.hidden_handles, {handle})
-        self.assertTrue(w.reveal_hidden_action.isVisible() or not w.isVisible())
-        self.assertFalse(any(not item.path().isEmpty() for item in w.background_items))
-        w.undo_action.trigger()
+        w.discard_mode_action.trigger()
         self.assertEqual(w.hidden_handles, set())
+        w.hide_elements_action.trigger()
+        w._picked_at(20.0, -20.0)
+        self.assertEqual(w.hidden_handles, set())      # only once finished
+        w.finish_mode_action.trigger()
+        self.assertEqual(w.hidden_handles, {handle})
+        self.assertFalse(any(not item.path().isEmpty() for item in w.background_items))
+        # A hidden line cannot be picked by the other tools.
+        w.boundary_action.trigger()
+        w._picked_at(20.0, -20.0)
+        self.assertEqual(w.boundary_handles, set())
+        w.finish_site_mode()
+        w.reveal_hidden_action.trigger()
+        self.assertEqual(w.view.pale_lines[1][1].widthF(), 3.0)
+        w._pick_hovered(20.0, -20.0)
+        self.assertEqual(len(w.view.pale_lines), 3)
+        self.assertFalse(w.view.grab().isNull())
+        w._picked_at(20.0, -20.0)
+        w.finish_mode_action.trigger()
+        self.assertEqual(w.hidden_handles, set())
+        self.assertIsNone(w.view.pale_lines)
         self.assertTrue(w.background_items)
+        w.undo_action.trigger()
+        self.assertEqual(w.hidden_handles, {handle})
+
+    def test_starting_another_tool_finishes_the_site_tool(self):
+        w = self.window
+        w.view.resetTransform()
+        w.hide_elements_action.trigger()
+        w._picked_at(20.0, -20.0)
+        w.parking_lot_action.trigger()
+        self.assertEqual(w.site_mode, "")
+        self.assertEqual(len(w.hidden_handles), 1)
+        self.assertTrue(w.view.parking_mode)
+        w.boundary_action.trigger()
+        self.assertFalse(w.view.parking_mode)
+        w.place_vehicle_action.trigger()
+        self.assertEqual((w.site_mode, w.view.pick_mode, w.view.placement_stage), ("", False, "position"))
+
+    def test_recent_files_are_listed_on_the_welcome_screen(self):
+        w = self.window
+        source = self.folder / "site.dxf"
+        self.assertEqual([e["path"] for e in w._recent_files()], [str(source)])
+        project = self.folder / "study.oasp"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
+            self.assertTrue(w.save_editable_project())
+        w._show_start_screen()
+        self.assertEqual([b.text().split("\n")[0] for b in w.start_screen.recent_buttons], ["study.oasp", "site.dxf"])
+        w.start_screen.recent_buttons[1].click()
+        self.assertEqual(w.drawing_path, source)
+        self.assertEqual([Path(e["path"]).name for e in w._recent_files()], ["site.dxf", "study.oasp"])
+        project.unlink()
+        with patch.object(QMessageBox, "information") as told:
+            w.open_recent(str(project))
+        told.assert_called_once()
+        self.assertEqual(len(w._recent_files()), 1)
+        w.start_screen.clear_recent_button.click()
+        self.assertEqual(w._recent_files(), [])
 
     def test_template_saves_to_the_vehicle_library(self):
         w = self.window
@@ -627,7 +762,7 @@ class PlacementEditorTests(unittest.TestCase):
 
     def test_selection_drives_the_parameters_sidebar_and_delete_key(self):
         from PySide6.QtCore import QEvent
-        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtGui import QAction, QKeyEvent
         w = self.window
         self.assertIs(w.properties_stack.currentWidget(), w.properties_empty)
         w.sketch_actions["line"].trigger()
@@ -640,8 +775,25 @@ class PlacementEditorTests(unittest.TestCase):
         w.view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier))
         self.assertEqual(w.sketch_elements, [])
         self.assertIs(w.properties_stack.currentWidget(), w.properties_empty)
+        # Delete and Backspace act on the selection from any ribbon tab, and are nobody else's shortcut.
+        shortcuts = [s.toString() for a in w.findChildren(QAction) for s in a.shortcuts()]
+        self.assertEqual(shortcuts.count("Del"), 1)
+        self.assertNotIn("Backspace", shortcuts)
+        w.boundary_handles = {w.background_entities[0][0]}
+        w._render_underlay_marks()
+        w.underlay_items[0].setSelected(True)
+        w.delete_action.trigger()
+        self.assertEqual(w.boundary_handles, set())
         # Paths are selectable in the viewport.
         self.drive()
+        w.view.scene.clearSelection()
+        w.draw_action.setChecked(True)
+        w.set_drawing_mode(True)
+        count = len(w.route_points)
+        w.view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Backspace, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(len(w.route_points), count - 1)
+        w.undo_action.trigger()
+        w.finish_route()
         w.view.scene.clearSelection()
         w.route_line_item.setSelected(True)
         self.assertEqual(w._selection_target(), ("path", w.active_path_id))
@@ -670,6 +822,24 @@ class PlacementEditorTests(unittest.TestCase):
         w.undo_action.trigger()
         self.assertFalse(w.parking_lots[0].opposite)
 
+    def test_parking_lot_turns_in_steps(self):
+        import math
+        w = self.window
+        keys = Qt.KeyboardModifier
+        for pressed, expected in ((keys.NoModifier, 10.0), (keys.AltModifier, 11.3), (keys.ShiftModifier, 0.0)):
+            with patch.object(QApplication, "keyboardModifiers", return_value=pressed):
+                w.parking_lot_action.trigger()
+                w._parking_clicked(0.0, 0.0)
+                w._parking_moved(20.0, 4.0)
+                w._parking_clicked(20.0, 4.0)
+            x, y = w.parking_lots[-1].end
+            self.assertAlmostEqual(math.degrees(math.atan2(y, x)), expected, places=1)
+        # Stretching a freely turned row keeps its direction.
+        w._selected_lot_id = w.parking_lots[1].id
+        w._lot_grip("end", QPointF(30.0, -6.2), False)
+        x, y = w.parking_lots[1].end
+        self.assertAlmostEqual(math.degrees(math.atan2(y, x)), 11.3, places=1)
+
     def test_lot_envelope_follows_figure_5_2(self):
         from openarchsp.parking import ParkingLot, lot_geometry
         outline = lot_geometry(ParkingLot.new((0, 0), (2.4, 0)), 1.0).envelopes[0]
@@ -692,7 +862,6 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertFalse(w.view.pick_mode)
 
     def test_context_menus_offer_actions_for_each_element(self):
-        from PySide6.QtWidgets import QMenu
         w = self.window
         self.drive()
         w.parking_lot_action.trigger()
@@ -738,7 +907,6 @@ class PlacementEditorTests(unittest.TestCase):
         w.view.scene.clearSelection()
         item.setSelected(True)
         self.assertEqual({g.role for g in w.sketch_grip_items}, {"0", "1"})
-        grip = next(g for g in w.sketch_grip_items if g.role == "1")
         w._sketch_grip("1", QPointF(20.0, -70.0), True)
         w._sketch_grip("1", QPointF(20.0, -70.0), False)
         self.assertEqual(w.sketch_elements[-1].controls[1], (20.0, 70.0))
@@ -782,15 +950,34 @@ class PlacementEditorTests(unittest.TestCase):
         from openarchsp.report import ReportDialog, ReportOptions, page_image, save_docx
         w = self.window
         self.drive()
-        w.boundaries_action.trigger()
-        w._pick_toggle({w.background_entities[0][0]})
-        w.accept_pick_tool()
+        # Without a boundary there is nothing to conform to, whatever other lines are crossed.
         findings = w._path_findings(w.active_path, ReportOptions())
-        self.assertEqual(findings.moves, 1)
-        self.assertEqual(findings.sequence, "F")
+        self.assertEqual(findings.suggested_status(ReportOptions())[0], "Not assessed")
+        self.assertEqual((findings.moves, findings.sequence), (1, "F"))
         self.assertIsNotNone(findings.image)
+        w.boundary_action.trigger()
+        w.sketch_actions["line"].trigger()
+        w._sketch_clicked(-200.0, 300.0)
+        w._sketch_clicked(200.0, 300.0)
+        w.finish_site_mode()
+        findings = w._path_findings(w.active_path, ReportOptions())
         self.assertIn("Site boundary", findings.key)
-        self.assertTrue(findings.boundary_crossed or findings.boundary_gap_m is not None)
+        self.assertGreater(findings.boundary_gap_m, 0)
+        self.assertIn(("Boundary lines crossed", "No lines crossed"), findings.rows(ReportOptions()))
+        # Too many moves or a small gap is noted, but only a crossing makes it non-conforming.
+        strict = ReportOptions(max_moves=0, test_gap_m=1000.0)
+        self.assertEqual(findings.suggested_status(strict)[0], "Conforming")
+        self.assertEqual(findings.suggested_findings(strict).count("Note:"), 2)
+        middle = w.route_points[len(w.route_points) // 2]
+        w.boundary_action.trigger()
+        w.sketch_actions["line"].trigger()
+        w.snap_action.setChecked(False)
+        w._sketch_clicked(middle[0] - 30.0, middle[1] - 1.0)
+        w._sketch_clicked(middle[0] + 30.0, middle[1] + 1.0)
+        w.finish_site_mode()
+        findings = w._path_findings(w.active_path, ReportOptions())
+        self.assertEqual(findings.lines_crossed, 1)
+        self.assertEqual(findings.suggested_status(strict), ("Non-conforming", "NON-CONFORMING - BOUNDARY CROSSED"))
         captured = {}
         with patch.object(ReportDialog, "exec", lambda dialog: captured.setdefault("d", dialog) and 0):
             w.export_analysis_report()
@@ -800,6 +987,77 @@ class PlacementEditorTests(unittest.TestCase):
         target = self.folder / "report.docx"
         save_docx(target, options, dialog.paths)
         self.assertGreater(target.stat().st_size, 10_000)
+        # An untouched suggestion follows new measurements; edited text is kept.
+        w.sketch_elements = w.sketch_elements[:1]
+        captured.clear()
+        with patch.object(ReportDialog, "exec", lambda dialog: captured.setdefault("d", dialog) and 0):
+            w.export_analysis_report()
+        self.assertEqual(captured["d"].paths[0].status, "Conforming")
+        captured["d"].path_tabs[0].text.setPlainText("Checked on site.")
+        captured["d"].collect()
+        captured.clear()
+        with patch.object(ReportDialog, "exec", lambda dialog: captured.setdefault("d", dialog) and 0):
+            w.export_analysis_report()
+        self.assertEqual(captured["d"].paths[0].findings, "Checked on site.")
+
+    def test_vehicles_placed_on_the_route_can_be_selected_and_deleted(self):
+        w = self.window
+        self.drive()
+        w.calculate_envelope()
+        w.preview_pool.waitForDone()
+        self.app.processEvents()
+        route = w.simulation_result.steer_axle_path
+        for part in (0.3, 0.7):
+            w.place_station_action.trigger()
+            self.assertTrue(w.view.position_mode)
+            w.view.positionClicked.emit(*route[int(len(route) * part)])
+        self.assertEqual(len(w.active_path.vehicle_stations), 2)
+        first, second = w.active_path.vehicle_stations
+        # With the tool on, clicking a placed vehicle selects it instead of adding another.
+        body = next(i for i in w.position_items if i.data(1) == "station:0")
+        centre = body.path().boundingRect().center()
+        w.place_station_action.trigger()
+        w.view.positionClicked.emit(centre.x(), -centre.y())
+        self.assertEqual(len(w.active_path.vehicle_stations), 2)
+        self.assertEqual(w._selection_target(), ("station", "0"))
+        self.assertEqual(w.vehicle_station_list.currentRow(), 0)
+        self.assertIs(w.properties_stack.currentWidget(), w.element_page)
+        # The selection survives a redraw; the list selects in the drawing.
+        w._stations_changed()
+        self.assertEqual(w._selection_target(), ("station", "0"))
+        w.vehicle_station_list.setCurrentRow(1)
+        self.assertEqual(w._selection_target(), ("station", "1"))
+        item = next(i for i in w.position_items if i.data(1) == "station:1")
+        menu = w.show_context_menu(item, QPointF(0, 0).toPoint(), run=False)
+        self.assertIn("Delete vehicle position", [a.text() for a in menu.actions()])
+        w.delete_action.trigger()
+        self.assertEqual(w.active_path.vehicle_stations, [first])
+        self.assertGreater(len(w.route_points), 1)
+        w.undo_action.trigger()
+        self.assertEqual(w.active_path.vehicle_stations, [first, second])
+
+    def test_report_places_the_vehicle_at_every_full_stop(self):
+        from openarchsp.report import ReportOptions
+        w = self.window
+        self.place((0.0, 0.0), (10.0, 0.0))
+        for x, y in ((12.0, 0.0), (24.0, 4.0)):
+            w.add_route_point(x, y)
+        w.finish_route()
+        w.active_path.full_stops = {1: 20.0}
+        path = w.active_path
+        findings = w._path_findings(path, ReportOptions())
+        self.assertIn("Vehicle at full stops", findings.key)
+        from openarchsp.project import PathPose, calculate_path
+        geometry = w.vehicle_geometries[path.vehicle_id]
+        settings = path.settings or w._settings()
+        result, _ = calculate_path(path.points, geometry, settings, 1.0, False, path.reverse_segments,
+                                   PathPose.of(path))
+        placed = w._report_vehicles(path, result, geometry, settings, [1], ["F", "F"])
+        self.assertEqual([label for label, _items in placed], ["Start", "Stop 1", "Finish"])
+        # The wheels stand at the angle set for the stop.
+        tips = [item.toolTip() for item, kind in placed[1][1] if kind == "wheel" and "steer" in item.toolTip()]
+        self.assertEqual(len(tips), 2)
+        self.assertTrue(all(14.0 < float(tip.split("·")[1].split("°")[0]) < 26.0 for tip in tips), tips)
 
     def test_autosave_and_logs(self):
         from openarchsp import logs

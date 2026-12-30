@@ -25,6 +25,9 @@ class UnderlayIndex:
         for handle, rect in self.bounds.items():
             for key in self._cells(rect):
                 self.grid[key].append(handle)
+        # Entities too big for their capped cells are always candidates.
+        self.large = {h for h, r in self.bounds.items()
+                      if r.width() > self.cell * 60 or r.height() > self.cell * 60}
 
     def _cells(self, rect: QRectF):
         x0 = int((rect.left() - self.origin.x()) // self.cell)
@@ -43,18 +46,20 @@ class UnderlayIndex:
         found: set[str] = set()
         for key in self._cells(rect):
             found.update(self.grid.get(key, ()))
-        # Entities too big for their capped cells are always candidates.
-        found.update(h for h, r in self.bounds.items()
-                     if r.width() > self.cell * 60 or r.height() > self.cell * 60)
-        return found
+        return found | self.large
 
-    def pick(self, point: QPointF, tolerance: float) -> str | None:
-        """The entity whose line passes nearest ``point``, within ``tolerance``."""
+    def pick(self, point: QPointF, tolerance: float, *, only=None, exclude=frozenset()) -> str | None:
+        """The entity whose line passes within ``tolerance`` of ``point``.
+
+        ``only`` limits the pick to those handles; ``exclude`` leaves handles out.
+        """
         probe = QRectF(point.x() - tolerance, point.y() - tolerance, 2 * tolerance, 2 * tolerance)
         stroker = QPainterPathStroker()
         stroker.setWidth(2 * tolerance)
         best, best_area = None, math.inf
         for handle in self._near(probe):
+            if handle in exclude or (only is not None and handle not in only):
+                continue
             rect = self.bounds[handle]
             if not rect.adjusted(-tolerance, -tolerance, tolerance, tolerance).contains(point):
                 continue
@@ -80,8 +85,8 @@ class UnderlayIndex:
         """Snap points: ends and corners of the lines (curves give only their ends)."""
         if getattr(self, "_vertex_grid", None) is not None:
             return self._vertex_grid
-        grid: dict[tuple[int, int], list[QPointF]] = defaultdict(list)
-        for path in self.paths.values():
+        grid: dict[tuple[int, int], list[tuple[QPointF, str]]] = defaultdict(list)
+        for handle, path in self.paths.items():
             for polygon in path.toSubpathPolygons():
                 count = polygon.count()
                 if count == 0:
@@ -90,11 +95,11 @@ class UnderlayIndex:
                     [polygon.at(0), polygon.at(count - 1)]
                 for p in points:
                     key = (int((p.x() - self.origin.x()) // self.cell), int((p.y() - self.origin.y()) // self.cell))
-                    grid[key].append(p)
+                    grid[key].append((p, handle))
         self._vertex_grid = grid
         return grid
 
-    def nearest_vertex(self, point: QPointF, tolerance: float) -> QPointF | None:
+    def nearest_vertex(self, point: QPointF, tolerance: float, *, exclude=frozenset()) -> QPointF | None:
         grid = self._vertices()
         cx = int((point.x() - self.origin.x()) // self.cell)
         cy = int((point.y() - self.origin.y()) // self.cell)
@@ -102,7 +107,9 @@ class UnderlayIndex:
         best, best_d = None, tolerance
         for x in range(cx - reach, cx + reach + 1):
             for y in range(cy - reach, cy + reach + 1):
-                for p in grid.get((x, y), ()):
+                for p, handle in grid.get((x, y), ()):
+                    if handle in exclude:
+                        continue
                     d = math.hypot(p.x() - point.x(), p.y() - point.y())
                     if d <= best_d:
                         best, best_d = p, d

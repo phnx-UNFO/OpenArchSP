@@ -1,7 +1,10 @@
 """First-run orientation with a direct route into the drawing editor."""
 
+import datetime
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QSize, Signal
-from PySide6.QtGui import QIcon, QKeySequence
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QBoxLayout, QFrame, QHBoxLayout, QLabel, QScrollArea,
     QToolButton, QVBoxLayout, QWidget, QSizePolicy, QLayout,
@@ -10,10 +13,13 @@ from PySide6.QtWidgets import (
 
 class StartScreen(QScrollArea):
     openRequested = Signal()
+    openRecent = Signal(str)
+    clearRecent = Signal()
     returnRequested = Signal()
 
     def __init__(self, assets):
         super().__init__()
+        self.assets = assets
         self.setObjectName("startScreen")
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -30,6 +36,14 @@ class StartScreen(QScrollArea):
             QLabel#stepTitle { font-size: 14px; font-weight: 600; color: #edf3f1; }
             QLabel#stepNumber { color: #a8ccbf; font-size: 14px; font-weight: 600; }
             QLabel#sectionTitle { color: #a8ccbf; font-weight: 600; }
+            QFrame#recent { background: #232d31; border: 1px solid #39494e; border-radius: 12px; }
+            QFrame#recent QLabel { background: transparent; border: none; }
+            QToolButton#recentFile { background: transparent; border: 1px solid transparent; border-radius: 6px;
+                padding: 7px 10px; text-align: left; color: #edf3f1; }
+            QToolButton#recentFile:hover { background: #2f3c41; border: 1px solid #4a5c61; }
+            QToolButton#recentFile:focus { border: 1px solid #8fcbb7; }
+            QToolButton#clearRecent { color: #a8ccbf; border: none; padding: 2px 4px; }
+            QToolButton#clearRecent:hover { color: #edf3f1; }
             QToolButton#openProject { background: #a2c8bb; color: #172521; border: 1px solid #badacd;
                 border-radius: 7px; padding: 13px 20px; font-size: 14px; font-weight: 600; }
             QToolButton#openProject:hover { background: #b8dbcf; }
@@ -89,16 +103,29 @@ class StartScreen(QScrollArea):
         self.return_button.clicked.connect(self.returnRequested)
         self.return_button.hide()
         launch.addWidget(self.return_button)
-        launch.addSpacing(24)
-        launch.addWidget(self.label("Move around", "sectionTitle"))
-        launch.addWidget(self.label("Scroll to zoom. Hold the middle mouse button and drag to pan."))
-        launch.addSpacing(6)
-        undo = QKeySequence(QKeySequence.StandardKey.Undo).toString(QKeySequence.SequenceFormat.NativeText)
-        redo = QKeySequence(QKeySequence.StandardKey.Redo).toString(QKeySequence.SequenceFormat.NativeText)
-        launch.addWidget(self.label("Undo and redo", "sectionTitle"))
-        launch.addWidget(self.label(
-            f"{undo} undoes your last edit. {redo} restores it. Both work for waypoint edits and path changes."
-        ))
+        launch.addSpacing(10)
+        recent = QFrame()
+        recent.setObjectName("recent")
+        recent_layout = QVBoxLayout(recent)
+        recent_layout.setContentsMargins(14, 14, 14, 12)
+        recent_layout.setSpacing(4)
+        heading = QHBoxLayout()
+        heading.setContentsMargins(10, 0, 4, 4)
+        heading.addWidget(self.label("Recent files", "guideTitle"), 1)
+        self.clear_recent_button = QToolButton()
+        self.clear_recent_button.setObjectName("clearRecent")
+        self.clear_recent_button.setText("Clear list")
+        self.clear_recent_button.clicked.connect(self.clearRecent)
+        heading.addWidget(self.clear_recent_button)
+        recent_layout.addLayout(heading)
+        self.recent_rows = QVBoxLayout()
+        self.recent_rows.setSpacing(2)
+        recent_layout.addLayout(self.recent_rows)
+        self.recent_empty = self.label("Drawings and projects you open will be listed here.")
+        self.recent_empty.setContentsMargins(10, 0, 0, 4)
+        recent_layout.addWidget(self.recent_empty)
+        self.recent_buttons: list[QToolButton] = []
+        launch.addWidget(recent)
         launch.addStretch(1)
         self.columns.addLayout(launch, 4)
 
@@ -136,6 +163,38 @@ class StartScreen(QScrollArea):
             row.addLayout(text, 1)
             guide_layout.addLayout(row)
         self.columns.addWidget(guide, 6)
+
+    def set_recent(self, files) -> None:
+        """List the recent files: dicts with ``path`` and ``opened`` (ISO time), newest first."""
+        for button in self.recent_buttons:
+            self.recent_rows.removeWidget(button)
+            button.hide()
+            button.deleteLater()
+        self.recent_buttons = []
+        for entry in files:
+            path = Path(entry["path"])
+            try:
+                when = datetime.datetime.fromisoformat(entry.get("opened", ""))
+                opened = f"{when.day} {when:%b %Y, %H:%M}"
+            except ValueError:
+                opened = ""
+            button = QToolButton()
+            button.setObjectName("recentFile")
+            folder = str(path.parent)
+            if len(folder) > 46:
+                folder = "…" + folder[-45:]
+            button.setText(f"{path.name}\n{folder}" + (f"  ·  {opened}" if opened else ""))
+            button.setToolTip(str(path))
+            button.setIcon(QIcon(str(self.assets / "icons" /
+                                     ("project.svg" if path.suffix.lower() == ".oasp" else "layer.svg"))))
+            button.setIconSize(QSize(20, 20))
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            button.clicked.connect(lambda _checked=False, p=str(path): self.openRecent.emit(p))
+            self.recent_rows.addWidget(button)
+            self.recent_buttons.append(button)
+        self.recent_empty.setVisible(not self.recent_buttons)
+        self.clear_recent_button.setVisible(bool(self.recent_buttons))
 
     @staticmethod
     def label(text, name=""):

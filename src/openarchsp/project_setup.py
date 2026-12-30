@@ -1,8 +1,12 @@
-"""Project setup dialogs: site location and the vehicle library."""
+"""Settings dialogs: site location and the vehicle library."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+import random
+import re
+
+from PySide6.QtCore import QRegularExpression, Qt
+from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -28,7 +32,41 @@ REGIONS = {
         "Canterbury", "Otago", "Southland", "Chatham Islands",
     ),
 }
-SITE_FIELDS = ("country", "street", "locality", "region", "postcode", "lot")
+
+# Made-up examples shown in grey in the empty Location fields; never saved.
+EXAMPLE_STREETS = ("Banksia Street", "Wattle Avenue", "Harbour Road", "Station Street", "Hillcrest Parade",
+                   "Kowhai Road", "Orchard Lane", "Bayview Terrace")
+EXAMPLE_TOWNS = {
+    "Australia": (("Newtown", "2042"), ("Brunswick", "3056"), ("Paddington", "4064"), ("Norwood", "5067")),
+    "New Zealand": (("Ponsonby", "1011"), ("Petone", "5012"), ("Riccarton", "8011"), ("Tawa", "5028")),
+}
+
+
+def example_site(country: str) -> dict:
+    """A random made-up address, lot and deposited plan to show the format wanted."""
+    town, postcode = random.choice(EXAMPLE_TOWNS[country])
+    return {"street": f"{random.randint(2, 180)} {random.choice(EXAMPLE_STREETS)}", "locality": town,
+            "postcode": postcode, "lot": str(random.randint(1, 60)), "dp": str(random.randint(10000, 999999))}
+
+
+def split_lot_plan(site: dict) -> tuple[str, str]:
+    """(lot, plan); older projects kept both in one field, such as "Lot 12 DP 34567"."""
+    lot, plan = site.get("lot", "").strip(), site.get("dp", "").strip()
+    if not plan:
+        found = re.fullmatch(r"(?:lot\s*)?(\w+)[\s,/]+((?:DP|SP|RP|LP|PS|CP)\s*\w+)", lot, re.IGNORECASE)
+        if found:
+            lot, plan = found.group(1), found.group(2)
+    return lot, plan
+
+
+def format_lot_plan(site: dict | None) -> str:
+    """The legal description, such as "Lot 12 DP 34567"."""
+    lot, plan = split_lot_plan(site or {})
+    if lot and not lot.lower().startswith("lot"):
+        lot = f"Lot {lot}"
+    if plan.isdigit():
+        plan = f"DP {plan}"
+    return " ".join(v for v in (lot, plan) if v)
 
 
 def format_site_address(site: dict | None) -> str:
@@ -53,15 +91,15 @@ class LocationDialog(QDialog):
         self.country.addItems(COUNTRIES)
         self.country.setCurrentIndex(max(0, self.country.findText(site.get("country", "Australia"))))
         self.street = QLineEdit(site.get("street", ""))
-        self.street.setPlaceholderText("e.g. 21 Winifred Avenue")
         self.locality = QLineEdit(site.get("locality", ""))
         self.region = QComboBox()
         self.region.setEditable(True)
         self.postcode = QLineEdit(site.get("postcode", ""))
         self.postcode.setMaxLength(4)
-        self.postcode.setInputMask("9999;")
-        self.lot = QLineEdit(site.get("lot", ""))
-        self.lot.setPlaceholderText("Optional, e.g. Lot 12 DP 34567")
+        self.postcode.setValidator(QRegularExpressionValidator(QRegularExpression(r"\d{0,4}"), self))
+        lot, plan = split_lot_plan(site)
+        self.lot = QLineEdit(lot)
+        self.dp = QLineEdit(plan)
         self.locality_label = QLabel()
         self.region_label = QLabel()
         form.addRow("Country", self.country)
@@ -69,8 +107,9 @@ class LocationDialog(QDialog):
         form.addRow(self.locality_label, self.locality)
         form.addRow(self.region_label, self.region)
         form.addRow("Postcode", self.postcode)
-        form.addRow("Lot / plan", self.lot)
-        note = QLabel("Australia and New Zealand are supported. The address is saved with the project for reports.")
+        form.addRow("Lot no.", self.lot)
+        form.addRow("Deposited plan (DP)", self.dp)
+        note = QLabel("The grey text is only an example. Australia and New Zealand are supported. The address is saved with the project for reports.")
         note.setWordWrap(True)
         note.setStyleSheet("color: #838c92;")
         form.addRow(note)
@@ -93,6 +132,9 @@ class LocationDialog(QDialog):
         if current in REGIONS[country]:
             self.region.setCurrentText(current)
         self.locality_label.setText("Suburb" if country == "Australia" else "Suburb / town")
+        example = example_site(country)
+        for key in ("street", "locality", "postcode", "lot", "dp"):
+            getattr(self, key).setPlaceholderText(f"e.g. {example[key]}")
         self.region_label.setText("State / territory" if country == "Australia" else "Region")
 
     def _validate(self, *_args) -> None:
@@ -107,6 +149,7 @@ class LocationDialog(QDialog):
             "region": self.region.currentText().strip(),
             "postcode": self.postcode.text().strip(),
             "lot": self.lot.text().strip(),
+            "dp": self.dp.text().strip(),
         }
 
 

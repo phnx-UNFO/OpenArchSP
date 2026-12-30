@@ -24,10 +24,6 @@ log = logging.getLogger("openarchsp")
 _log_file: Path | None = None
 
 
-def log_file() -> Path | None:
-    return _log_file
-
-
 def setup_logging() -> Path | None:
     """Start this session's log file; returns its path (None if logging could not start)."""
     global _log_file

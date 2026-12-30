@@ -12,7 +12,6 @@ from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPainte
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDoubleSpinBox,
-    QFrame,
     QGraphicsItem,
     QGraphicsPathItem,
     QGraphicsRectItem,
@@ -33,10 +32,11 @@ START_WAYPOINT_COLOR = "#3fbf6f"
 END_WAYPOINT_COLOR = "#f39c32"
 # Outline of the vehicle drawn at the selected waypoint.
 SELECTED_POSE_COLOR = "#ffd166"
-ACCENT = "#8fcbb7"
 UNIT_COLORS = ("#f2f4f5", "#c9d0d5", "#aeb7be", "#e3e7eb")
 
 Point = tuple[float, float]
+
+VEHICLE_BODY_Z = 62.0   # drawing order of vehicle bodies on the route
 
 
 def wrap_degrees(value: float) -> float:
@@ -156,7 +156,7 @@ def combination_items(
     ghost: bool = False,
     outline: str | None = None,
     tooltip: str = "",
-    z: float = 62,
+    z: float = VEHICLE_BODY_Z,
 ) -> list[tuple[QGraphicsItem, str]]:
     """Bodies, travel arrows, wheels and couplings for one pose of a combination.
 
@@ -768,9 +768,6 @@ class CollapsibleSection(QWidget):
         layout.addWidget(content, 1)
         self.header.toggled.connect(self.set_expanded)
 
-    def is_expanded(self) -> bool:
-        return self.header.isChecked()
-
     def set_expanded(self, expanded: bool) -> None:
         self.header.blockSignals(True)
         self.header.setChecked(expanded)
@@ -973,8 +970,6 @@ class GripItem(QGraphicsPathItem):
     then the release with live cleared. A click without dragging sends just
     the release.
     """
-
-    SHAPES = ("square", "arrow", "plus")
 
     def __init__(self, role: str, kind: str, scene_point: QPointF, callback, tooltip: str = "",
                  angle_deg: float = 0.0, color: str = "#70b7d3") -> None:

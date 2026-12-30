@@ -1,4 +1,4 @@
-"""Linework drawn over the site: lines, rectangles, polygons, arcs, splines, ellipses.
+"""Linework drawn over the site: lines, rectangles, arcs, splines and ellipses.
 
 Every element is kept as a polyline in drawing units (curves are sampled
 finely), with the name of the tool that drew it. That keeps saving, picking
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 Point = tuple[float, float]
 
@@ -19,7 +19,7 @@ TOOLS = {
     "rect": "Rectangle",
     "circle": "Circle",
     "arc_3pt": "Start-end-radius arc",
-    "arc_centre": "Center-ends arc",
+    "arc_centre": "Centre-ends arc",
     "arc_tangent": "Tangent end arc",
     "fillet": "Fillet arc",
     "spline": "Spline",
@@ -45,13 +45,8 @@ PROMPTS = {
     "spline": ("Click the first point", "Click the next point · Enter or right-click finishes"),
     "ellipse": ("Click the centre", "Click the end of the first axis", "Click to set the second axis"),
     "ellipse_partial": ("Click one end of the axis", "Click the other end", "Click to set the radius"),
-    "pick": ("Click an underlay line to copy it",),
+    "pick": ("Click a line, or drag a window round several",),
 }
-
-
-# Older names kept so projects drawn with them still open.
-LEGACY_TOOLS = {"polygon_in": "Inscribed polygon", "polygon_out": "Circumscribed polygon",
-                "pick": "Picked line"}
 
 
 def _pts(values) -> tuple[Point, ...]:
@@ -65,7 +60,8 @@ class SketchElement:
     ``controls`` are the points that define it (a line's ends, a circle's
     centre and a point on it, a spline's control points ...); ``points`` is
     the polyline drawn from them. ``params`` holds anything else the shape
-    needs, such as the start direction of a tangent arc.
+    needs, such as the start direction of a tangent arc. A ``boundary``
+    element is a site boundary: crossing it makes a path non-conforming.
     """
 
     id: str
@@ -74,6 +70,7 @@ class SketchElement:
     closed: bool = False
     controls: tuple[Point, ...] = ()
     params: tuple[float, ...] = ()
+    boundary: bool = False
 
     @staticmethod
     def new(kind: str, points, closed: bool = False, controls=None, params=()) -> "SketchElement":
@@ -98,12 +95,11 @@ class SketchElement:
         if made is None:
             return self
         points, closed = made
-        params = self.params
-        return SketchElement(self.id, self.kind, _pts(points), closed, controls, params)
+        return replace(self, points=_pts(points), closed=closed, controls=controls)
 
     def moved(self, dx: float, dy: float) -> "SketchElement":
-        return SketchElement(self.id, self.kind, tuple((x + dx, y + dy) for x, y in self.points), self.closed,
-                             tuple((x + dx, y + dy) for x, y in self.controls), self.params)
+        return replace(self, points=tuple((x + dx, y + dy) for x, y in self.points),
+                       controls=tuple((x + dx, y + dy) for x, y in self.controls))
 
     def to_dict(self) -> dict:
         data = {"id": self.id, "kind": self.kind, "points": [list(p) for p in self.points], "closed": self.closed}
@@ -111,6 +107,8 @@ class SketchElement:
             data["controls"] = [list(p) for p in self.controls]
         if self.params:
             data["params"] = list(self.params)
+        if self.boundary:
+            data["boundary"] = True
         return data
 
     @staticmethod
@@ -121,9 +119,10 @@ class SketchElement:
         controls = _pts(data["controls"]) if data.get("controls") else points
         params = tuple(float(v) for v in data.get("params", ()))
         kind = str(data.get("kind", "line"))
-        if kind in ("polygon_in", "polygon_out"):
+        if kind in ("polygon_in", "polygon_out"):    # from the polygon tools of older versions
             kind, controls = "polyline", points
-        return SketchElement(str(data["id"]), kind, points, bool(data.get("closed", False)), controls, params)
+        return SketchElement(str(data["id"]), kind, points, bool(data.get("closed", False)), controls, params,
+                             bool(data.get("boundary", False)))
 
     def grips(self) -> list[tuple[str, Point]]:
         """(role, point) of the stretch points shown when the element is selected.
@@ -167,8 +166,6 @@ class SketchElement:
             return self.with_controls([(x0, y0), (x1, y1)])
         index = int(role)
         c[index] = point
-        if self.kind == "circle" and index == 1:
-            return self.with_controls(c)
         return self.with_controls(c)
 
     def anchor_for(self, role: str) -> Point | None:
@@ -252,18 +249,6 @@ def arc_tangent(start: Point, direction: Point, end: Point) -> list[Point]:
     return arc_points(centre, abs(r), a0, sweep)
 
 
-def regular_polygon(centre: Point, point: Point, sides: int, inscribed: bool) -> list[Point]:
-    sides = max(3, sides)
-    r = math.dist(centre, point)
-    a0 = math.atan2(point[1] - centre[1], point[0] - centre[0])
-    if not inscribed:
-        # ``point`` is the middle of a side: corners sit half a step either side.
-        r = r / math.cos(math.pi / sides)
-        a0 += math.pi / sides
-    return [(centre[0] + r * math.cos(a0 + 2 * math.pi * i / sides),
-             centre[1] + r * math.sin(a0 + 2 * math.pi * i / sides)) for i in range(sides)]
-
-
 def ellipse_points(centre: Point, axis_end: Point, minor: float, start: float = 0.0,
                    sweep: float = 2 * math.pi) -> list[Point]:
     major = math.dist(centre, axis_end)
@@ -302,17 +287,15 @@ def catmull_rom(points: list[Point]) -> list[Point]:
     return out
 
 
-def shape(tool: str, clicks: list[Point], *, sides: int = 6, tangent: Point | None = None):
+def shape(tool: str, clicks: list[Point], *, tangent: Point | None = None):
     """(points, closed) for a tool's clicked points, or None if more are needed."""
-    if tool in ("line", "rect", "polygon_in", "polygon_out", "circle") and len(clicks) < 2:
+    if tool in ("line", "rect", "circle") and len(clicks) < 2:
         return None
     if tool == "line":
         return [clicks[0], clicks[1]], False
     if tool == "rect":
         (x0, y0), (x1, y1) = clicks[0], clicks[1]
         return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], True
-    if tool in ("polygon_in", "polygon_out"):
-        return regular_polygon(clicks[0], clicks[1], sides, tool == "polygon_in"), True
     if tool == "circle":
         r = math.dist(clicks[0], clicks[1])
         return arc_points(clicks[0], r, 0.0, 2 * math.pi)[:-1], True

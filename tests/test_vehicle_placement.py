@@ -1,5 +1,6 @@
 import math
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,9 +9,10 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import ezdxf
-from PySide6.QtCore import QPointF, QSettings, Qt
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt
+from PySide6.QtGui import QPainterPath
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QGraphicsView, QMessageBox
 
 from openarchsp.app import MainWindow, WaypointItem
 from openarchsp.placement import END_WAYPOINT_COLOR, START_WAYPOINT_COLOR, STOP_WAYPOINT_COLOR
@@ -822,6 +824,43 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertEqual(len(lot_geometry(w.parking_lots[0], 1.0).bays), 24)
         w.undo_action.trigger()
         self.assertFalse(w.parking_lots[0].opposite)
+
+    def test_deleted_lines_leave_the_scene_after_zooming(self):
+        # Qt crashed on the next redraw when a deleted line stayed in its index.
+        from openarchsp.drawing import new_scene
+        from openarchsp.placement import HitPathItem
+        view = QGraphicsView()
+        self.addCleanup(view.deleteLater)
+        scene = new_scene(view)
+        view.setScene(scene)
+        view.resize(800, 600)
+        for column in range(40):
+            for row in range(40):
+                scene.addLine(column * 10, row * 10, column * 10 + 5, row * 10 + 5)
+        area = QRectF(-500, -500, 1500, 1500)
+        path = QPainterPath(QPointF(100, 200))
+        path.lineTo(300, 205)
+        for _ in range(3):
+            view.resetTransform()
+            view.scale(0.1, 0.1)
+            line = HitPathItem(path, "path:test")
+            scene.addItem(line)
+            view.grab()
+            self.assertIn(line, scene.items(area))
+            view.scale(200, 200)
+            scene.removeItem(line)
+            self.assertNotIn(line, scene.items(area))
+        self.assertEqual(self.window.view.scene.itemIndexMethod(), scene.itemIndexMethod())
+
+    def test_signals_reach_undoable_methods_without_arguments(self):
+        w = self.window
+        errors = []
+        with patch.object(sys, "excepthook", lambda *error: errors.append(error)):
+            w.units_spin.setValue(w.units_spin.value() + 1.0)
+            paths = len(w.swept_paths)
+            w.copy_path_action.trigger()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(w.swept_paths), paths + 1)
 
     def test_space_turns_what_is_being_placed(self):
         w = self.window

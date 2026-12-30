@@ -56,7 +56,6 @@ from PySide6.QtWidgets import (
     QGraphicsPathItem,
     QGraphicsRectItem,
     QGraphicsPolygonItem,
-    QGraphicsScene,
     QGraphicsSimpleTextItem,
     QGraphicsView,
     QHeaderView,
@@ -102,7 +101,7 @@ from openarchsp.parking import (
 from openarchsp.start_screen import StartScreen
 from openarchsp.analysis import check_envelope_clearance, modelspace_layers
 from openarchsp.history import EditCommand, EditorState, PathState, undoable
-from openarchsp.drawing import background_pen, batch_paths, make_scene, prepare_background, read_dxf
+from openarchsp.drawing import background_pen, batch_paths, make_scene, new_scene, prepare_background, read_dxf
 from openarchsp.underlay import UnderlayIndex
 from openarchsp.sketch import CLICKS as SKETCH_CLICKS, PROMPTS as SKETCH_PROMPTS, TOOLS as SKETCH_TOOLS, SketchElement
 from openarchsp import sketch as sketching
@@ -371,7 +370,7 @@ class DrawingView(QGraphicsView):
         # "" when idle, otherwise "position" then "heading" while placing a vehicle.
         self.placement_stage = ""
         self._pan_position = None
-        self.scene = QGraphicsScene(self)
+        self.scene = new_scene(self)
         self.drawing_bounds = None
         self.setScene(self.scene)
         self.setBackgroundBrush(QColor("#1b1d20"))
@@ -5023,7 +5022,7 @@ class MainWindow(QMainWindow):
         self._queue_live_preview()
 
     @undoable("Change drawing scale")
-    def _drawing_scale_changed(self):
+    def _drawing_scale_changed(self) -> None:
         if not self._path_switching:
             for path in self.swept_paths:
                 path.simulation_result = None

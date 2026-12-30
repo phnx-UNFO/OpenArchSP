@@ -2,12 +2,14 @@
 
 Each run writes one log file to the system temp folder
 (``%TEMP%\\OpenArchSweptPaths\\logs`` on Windows). The newest 30 are kept.
-Uncaught errors and Qt warnings are logged too.
+Uncaught errors and Qt warnings are logged too, and after a hard crash the
+Python call stack is written to the end of the file.
 """
 
 from __future__ import annotations
 
 import datetime
+import faulthandler
 import logging
 import os
 import sys
@@ -46,6 +48,10 @@ def setup_logging() -> Path | None:
     log.addHandler(handler)
     log.setLevel(logging.DEBUG)
     _log_file = path
+    try:
+        faulthandler.enable(handler.stream)
+    except (OSError, ValueError):
+        pass
     from openarchsp import __version__
     log.info("OpenArch Swept Paths %s · Python %s · %s", __version__, sys.version.split()[0], sys.platform)
 

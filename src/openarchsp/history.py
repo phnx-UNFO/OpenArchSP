@@ -63,8 +63,13 @@ class EditCommand(QUndoCommand):
 def undoable(label):
     """Group nested editor operations into one undo step, including Qt signals."""
     def decorate(method):
+        # Signals pass their value (checked, new number) to a wrapped method
+        # even when it takes none, so drop what it has no room for.
+        accepted = method.__code__.co_argcount - 1
+
         @wraps(method)
         def wrapped(self, *args, **kwargs):
+            args = args[:accepted]
             if (self.document is None or self._history_depth or self._path_switching
                     or self._history_restoring):
                 return method(self, *args, **kwargs)

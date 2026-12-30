@@ -180,8 +180,20 @@ def background_pen() -> QPen:
     return pen
 
 
-def make_scene(shapes, parent) -> tuple[QGraphicsScene, QRectF]:
+def new_scene(parent) -> QGraphicsScene:
+    """An empty drawing scene.
+
+    It keeps no spatial index. Route lines have a clickable margin in screen
+    pixels, so their bounds change with the zoom, and Qt's index then keeps
+    pointers to deleted lines and crashes on the next redraw.
+    """
     scene = QGraphicsScene(parent)
+    scene.setItemIndexMethod(QGraphicsScene.ItemIndexMethod.NoIndex)
+    return scene
+
+
+def make_scene(shapes, parent) -> tuple[QGraphicsScene, QRectF]:
+    scene = new_scene(parent)
     bounds = QRectF()
     pen = QPen(QColor("#89939e"))
     pen.setCosmetic(True)

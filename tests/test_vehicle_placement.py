@@ -9,6 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import ezdxf
 from PySide6.QtCore import QPointF, QSettings, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 
 from openarchsp.app import MainWindow, WaypointItem
@@ -821,6 +822,33 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertEqual(len(lot_geometry(w.parking_lots[0], 1.0).bays), 24)
         w.undo_action.trigger()
         self.assertFalse(w.parking_lots[0].opposite)
+
+    def test_space_turns_what_is_being_placed(self):
+        w = self.window
+        step = 5.0 / w.view.transform().m11()      # 5 px in drawing units
+        w._placement_heading = 0.0
+        w.begin_vehicle_placement()
+        w._placement_moved(5.0, 5.0)
+        QTest.keyClick(w.view, Qt.Key.Key_Space)   # before the first click
+        w._placement_clicked(5.0, 5.0)
+        w._placement_moved(5.0 + step, 5.0)        # a twitch of the pointer keeps it
+        self.assertAlmostEqual(w._placement_heading, 45.0)
+        QTest.keyClick(w.view, Qt.Key.Key_Space)
+        w._placement_moved(5.0 + 2 * step, 5.0)
+        self.assertAlmostEqual(w._placement_heading, 90.0)
+        w._placement_moved(5.0 + 20 * step, 5.0)   # moving away turns it by pointer again
+        self.assertAlmostEqual(w._placement_heading, 0.0)
+        QTest.keyClick(w.view, Qt.Key.Key_Space)
+        w._placement_clicked(5.0 + 20 * step, 5.0)
+        self.assertAlmostEqual(w.active_path.start_heading_deg, 45.0)
+        w.finish_route()
+        w.design_envelope_action.trigger()
+        w._parking_moved(12.0, 12.0)
+        before = w._envelope_heading
+        w._parking_clicked(12.0, 12.0)
+        QTest.keyClick(w.view, Qt.Key.Key_Space)
+        w._parking_clicked(12.0, 12.0)
+        self.assertAlmostEqual(w.envelope_templates[-1].heading_deg, before + 45.0)
 
     def test_parking_lot_turns_in_steps(self):
         import math

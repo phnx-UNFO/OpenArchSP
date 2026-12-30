@@ -339,6 +339,7 @@ class DrawingView(QGraphicsView):
     placementMoved = Signal(float, float)
     placementClicked = Signal(float, float)
     placementCancelled = Signal()
+    turnRequested = Signal()
     parkingClicked = Signal(float, float)
     parkingMoved = Signal(float, float)
     parkingCancelled = Signal()
@@ -581,6 +582,11 @@ class DrawingView(QGraphicsView):
     def keyPressEvent(self, event: object) -> None:
         if event.key() == Qt.Key.Key_Escape and self.placement_stage:
             self.placementCancelled.emit()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Space and (self.placement_stage or self.parking_mode):
+            if not event.isAutoRepeat():
+                self.turnRequested.emit()
             event.accept()
             return
         if self.sketch_mode and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -1258,6 +1264,9 @@ class MainWindow(QMainWindow):
         self._placement_anchor: tuple[float, float] | None = None
         self._placement_last_point: tuple[float, float] | None = None
         self._placement_heading = 0.0
+        # Pointer position a Space turn is held at, until the pointer moves away.
+        self._turn_held_at: tuple[float, float] | None = None
+        self._turn_pointer: tuple[float, float] | None = None
         self._placement_vehicle_id = ""
         self._focused_waypoint: int | None = None
         self._selection_syncing = False
@@ -1285,6 +1294,7 @@ class MainWindow(QMainWindow):
         self.view.placementMoved.connect(self._placement_moved)
         self.view.placementClicked.connect(self._placement_clicked)
         self.view.placementCancelled.connect(self.cancel_vehicle_placement)
+        self.view.turnRequested.connect(self._turn_placement)
         self.view.parkingClicked.connect(self._parking_clicked)
         self.view.parkingMoved.connect(self._parking_moved)
         self.view.parkingCancelled.connect(self.cancel_parking_lot)
@@ -4414,8 +4424,9 @@ class MainWindow(QMainWindow):
         if on and self._begin_parking_tool("envelope"):
             self._envelope_stage = "position"
             self._envelope_point = None
+            self._turn_held_at = self._turn_pointer = None
             self.status.showMessage(
-                "Design envelope: click to place it · Esc or right-click cancels"
+                "Design envelope: click to place it · Space turns it 45° · Esc or right-click cancels"
             )
         else:
             self.cancel_parking_lot()
@@ -4530,28 +4541,31 @@ class MainWindow(QMainWindow):
         self._render_parking()
 
     def _envelope_moved(self, x: float, y: float) -> None:
+        self._turn_pointer = (x, y)
         if self._envelope_stage == "position":
             self._envelope_point = (x, y)
         elif self._envelope_stage == "heading" and self._envelope_point is not None:
             ax, ay = self._envelope_point
-            if math.hypot(x - ax, y - ay) < 1e-9:
+            if math.hypot(x - ax, y - ay) < 1e-9 or self._turn_held(x, y):
                 return
             heading = wrap_degrees(math.degrees(math.atan2(y - ay, x - ax)))
             if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
                 heading = round(heading / 15.0) * 15.0 % 360.0
             self._envelope_heading = heading
             self.status.showMessage(
-                f"Envelope facing {heading:.1f}° · click to fix · Shift snaps to 15° · Esc cancels"
+                f"Envelope facing {heading:.1f}° · click to fix · Space turns 45° · Shift snaps to 15° · Esc cancels"
             )
         self._render_parking()
 
     def _envelope_clicked(self, x: float, y: float) -> None:
         if self._envelope_stage == "position":
             self._envelope_point = (x, y)
+            if self._turn_held_at is not None:
+                self._turn_held_at = (x, y)
             self._envelope_stage = "heading"
             self.view.setCursor(Qt.CursorShape.SizeAllCursor)
             self.status.showMessage(
-                "Move the pointer around the envelope to turn it · click to fix it"
+                "Move the pointer around the envelope to turn it, or press Space for 45° · click to fix it"
             )
             self._render_parking()
         elif self._envelope_stage == "heading" and self._envelope_point is not None:
@@ -5210,12 +5224,13 @@ class MainWindow(QMainWindow):
         self._placement_vehicle_id = str(self.ribbon_vehicle_combo.currentData())
         self._placement_anchor = None
         self._placement_last_point = None
+        self._turn_held_at = self._turn_pointer = None
         self.view.placement_stage = "position"
         self.place_vehicle_action.setChecked(True)
         self.view.setCursor(Qt.CursorShape.CrossCursor)
         self.view.setFocus()
         name = self.vehicle_definitions[self._placement_vehicle_id].name
-        self.status.showMessage(f"Click to place the {name} · Esc or right-click to cancel")
+        self.status.showMessage(f"Click to place the {name} · Space turns it 45° · Esc or right-click to cancel")
 
     def cancel_vehicle_placement(self) -> None:
         active = bool(self.view.placement_stage)
@@ -5263,31 +5278,57 @@ class MainWindow(QMainWindow):
             self.view.scene.addItem(item)
             self.placement_items.append(item)
 
+    def _turn_placement(self) -> None:
+        """Space: turn the vehicle or envelope being placed 45° anticlockwise."""
+        if self.view.placement_stage:
+            self._placement_heading = heading = (self._placement_heading + 45.0) % 360.0
+            self._refresh_placement_preview()
+        elif self._parking_tool == "envelope":
+            self._envelope_heading = heading = (self._envelope_heading + 45.0) % 360.0
+            self._render_parking()
+        else:
+            return
+        self._turn_held_at = self._turn_pointer
+        self.status.showMessage(f"Heading {heading:.1f}° · click to fix · Space turns 45° · Esc cancels")
+
+    def _turn_held(self, x: float, y: float) -> bool:
+        """Whether a Space turn still stands: the pointer has moved under 25 px since."""
+        if self._turn_held_at is None:
+            return False
+        moved = math.dist((x, y), self._turn_held_at) * abs(self.view.transform().m11())
+        if moved < 25.0:
+            return True
+        self._turn_held_at = None
+        return False
+
     def _placement_moved(self, x: float, y: float) -> None:
+        self._turn_pointer = (x, y)
         stage = self.view.placement_stage
         if stage == "position":
             self._placement_last_point = (x, y)
         elif stage == "heading" and self._placement_anchor is not None:
             ax, ay = self._placement_anchor
-            if math.hypot(x - ax, y - ay) < 1e-9:
+            if math.hypot(x - ax, y - ay) < 1e-9 or self._turn_held(x, y):
                 return
             heading = wrap_degrees(math.degrees(math.atan2(y - ay, x - ax)))
             if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
                 heading = round(heading / 15.0) * 15.0 % 360.0
             self._placement_heading = heading
             self.status.showMessage(
-                f"Heading {heading:.1f}° · click to fix the starting position · Shift snaps to 15° · Esc cancels"
+                f"Heading {heading:.1f}° · click to fix the starting position · Space turns 45° · Shift snaps to 15° · Esc cancels"
             )
         self._refresh_placement_preview()
 
     def _placement_clicked(self, x: float, y: float) -> None:
         if self.view.placement_stage == "position":
             self._placement_anchor = (x, y)
+            if self._turn_held_at is not None:
+                self._turn_held_at = (x, y)
             self.view.placement_stage = "heading"
             self.view.setCursor(Qt.CursorShape.SizeAllCursor)
             self._refresh_placement_preview()
             self.status.showMessage(
-                "Move the pointer around the vehicle to turn it · click to fix the starting position"
+                "Move the pointer around the vehicle to turn it, or press Space for 45° · click to fix the starting position"
             )
         elif self.view.placement_stage == "heading" and self._placement_anchor is not None:
             self._commit_vehicle_placement()

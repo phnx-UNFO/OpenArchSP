@@ -109,6 +109,10 @@ class PlacementEditorTests(unittest.TestCase):
         self.preferences = patch("openarchsp.app.QSettings", return_value=prefs)
         self.preferences.start()
         self.addCleanup(self.preferences.stop)
+        # Never block on "save changes?" while a test reopens a drawing.
+        discard = patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard)
+        discard.start()
+        self.addCleanup(discard.stop)
         self.window = MainWindow()
         self.addCleanup(self.window.deleteLater)
         source = self.folder / "site.dxf"
@@ -597,7 +601,7 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertEqual(sorted(e.kind for e in w.sketch_elements), ["fillet", "line", "line"])
         w.cancel_sketch_tool()
         for tool, clicks in (("rect", [(20, 0), (25, 5)]), ("circle", [(30, 0), (32, 0)]),
-                             ("polygon_in", [(40, 0), (42, 0)]), ("arc_3pt", [(50, 0), (55, 0), (52, 2)]),
+                             ("arc_3pt", [(50, 0), (55, 0), (52, 2)]),
                              ("ellipse", [(60, 0), (64, 0), (60, 2)]),
                              ("ellipse_partial", [(70, 0), (74, 0), (72, 1)])):
             w.sketch_actions[tool].trigger()
@@ -610,7 +614,7 @@ class PlacementEditorTests(unittest.TestCase):
         w._sketch_finished()
         w.cancel_sketch_tool()
         kinds = [e.kind for e in w.sketch_elements]
-        for kind in ("rect", "circle", "polygon_in", "arc_3pt", "ellipse", "ellipse_partial", "spline"):
+        for kind in ("rect", "circle", "arc_3pt", "ellipse", "ellipse_partial", "spline"):
             self.assertIn(kind, kinds)
         count = len(w.sketch_elements)
         w.undo_action.trigger()
@@ -708,6 +712,117 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertIn("Delete waypoint", seen[1])
         self.assertIn("Add row across the driveway", seen[2])
         self.assertIn("Delete line", seen[3])
+
+    def test_sketch_snaps_squares_and_stretches(self):
+        w = self.window
+        w.view.resetTransform()
+        self.assertNotIn("polygon_in", w.sketch_actions)
+        # Snap onto the underlay's diagonal line end at (40, 40).
+        w.sketch_actions["line"].trigger()
+        w._sketch_clicked(39.5, 39.6)
+        w._sketch_clicked(50.0, 40.3)
+        w._sketch_escape()
+        w._sketch_escape()
+        line = w.sketch_elements[0]
+        self.assertEqual(line.controls[0], (40.0, 40.0))
+        # Ortho squares the second point up to the first.
+        w.ortho_action.setChecked(True)
+        w.sketch_actions["line"].trigger()
+        w._sketch_clicked(0.0, 60.0)
+        w._sketch_clicked(10.0, 63.0)
+        w.cancel_sketch_tool()
+        self.assertEqual(w.sketch_elements[-1].controls[1], (10.0, 60.0))
+        w.ortho_action.setChecked(False)
+        # Selecting a line shows its end points; dragging one stretches it.
+        item = next(i for i in w.sketch_items if i.data(1) == f"sketch:{w.sketch_elements[-1].id}")
+        w.view.scene.clearSelection()
+        item.setSelected(True)
+        self.assertEqual({g.role for g in w.sketch_grip_items}, {"0", "1"})
+        grip = next(g for g in w.sketch_grip_items if g.role == "1")
+        w._sketch_grip("1", QPointF(20.0, -70.0), True)
+        w._sketch_grip("1", QPointF(20.0, -70.0), False)
+        self.assertEqual(w.sketch_elements[-1].controls[1], (20.0, 70.0))
+        # Moving the whole line.
+        item = next(i for i in w.sketch_items if i.data(1) == f"sketch:{w.sketch_elements[-1].id}")
+        item.setPos(5.0, -5.0)
+        w._sketch_body_moved(item)
+        self.assertEqual(w.sketch_elements[-1].controls[0], (5.0, 65.0))
+        # Circles show their centre; splines their control points.
+        w.sketch_actions["circle"].trigger()
+        w._sketch_clicked(80.0, 80.0)
+        w._sketch_clicked(83.0, 80.0)
+        w.cancel_sketch_tool()
+        circle = w.sketch_elements[-1]
+        next(i for i in w.sketch_items if i.data(1) == f"sketch:{circle.id}").setSelected(True)
+        self.assertIn("centre", {g.role for g in w.sketch_grip_items})
+        w._sketch_grip("centre", QPointF(90.0, -90.0), False)
+        self.assertEqual(w.sketch_elements[-1].controls[0], (90.0, 90.0))
+        w.sketch_actions["spline"].trigger()
+        for x, y in ((0, 100), (5, 105), (10, 100)):
+            w._sketch_clicked(float(x), float(y))
+        w._sketch_finished()
+        w.cancel_sketch_tool()
+        spline = w.sketch_elements[-1]
+        w.view.scene.clearSelection()
+        next(i for i in w.sketch_items if i.data(1) == f"sketch:{spline.id}").setSelected(True)
+        self.assertEqual({g.role for g in w.sketch_grip_items}, {"0", "1", "2"})
+
+    def test_add_next_point_continues_a_finished_path(self):
+        w = self.window
+        self.place()
+        w.add_route_point(15.0, 0.0)
+        w.finish_route()
+        self.assertFalse(w.view.drawing_mode)
+        w.add_next_point_action.trigger()
+        self.assertTrue(w.view.drawing_mode)
+        w.add_route_point(25.0, 5.0)
+        self.assertEqual(len(w.route_points), 3)
+
+    def test_report_measures_each_path(self):
+        from openarchsp.report import ReportDialog, ReportOptions, page_image, save_docx
+        w = self.window
+        self.drive()
+        w.boundaries_action.trigger()
+        w._pick_toggle({w.background_entities[0][0]})
+        w.accept_pick_tool()
+        findings = w._path_findings(w.active_path, ReportOptions())
+        self.assertEqual(findings.moves, 1)
+        self.assertEqual(findings.sequence, "F")
+        self.assertIsNotNone(findings.image)
+        self.assertIn("Site boundary", findings.key)
+        self.assertTrue(findings.boundary_crossed or findings.boundary_gap_m is not None)
+        captured = {}
+        with patch.object(ReportDialog, "exec", lambda dialog: captured.setdefault("d", dialog) and 0):
+            w.export_analysis_report()
+        dialog = captured["d"]
+        options = dialog.collect()
+        self.assertFalse(page_image(options, dialog.paths[0], 1, 1, 800).isNull())
+        target = self.folder / "report.docx"
+        save_docx(target, options, dialog.paths)
+        self.assertGreater(target.stat().st_size, 10_000)
+
+    def test_autosave_and_logs(self):
+        from openarchsp import logs
+        w = self.window
+        self.place()
+        with patch.object(logs, "AUTOSAVE_DIR", self.folder / "autosave"), \
+                patch("openarchsp.app.AUTOSAVE_DIR", self.folder / "autosave"):
+            w.autosave()
+        self.assertTrue(list((self.folder / "autosave").glob("*-autosave.oasp")))
+        project = self.folder / "auto.oasp"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
+            self.assertTrue(w.save_editable_project())
+        w.add_route_point(20.0, 0.0)
+        before = project.stat().st_mtime_ns
+        import time
+        time.sleep(0.02)
+        w.autosave()
+        self.assertGreater(project.stat().st_mtime_ns, before)
+        self.assertEqual(w._edit_state(), w._saved_state)
+
+    def test_rubber_band_selection_is_the_idle_drag(self):
+        from PySide6.QtWidgets import QGraphicsView
+        self.assertEqual(self.window.view.dragMode(), QGraphicsView.DragMode.RubberBandDrag)
 
     def test_pinned_steering_has_a_fixed_height(self):
         w = self.window

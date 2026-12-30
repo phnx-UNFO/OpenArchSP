@@ -27,6 +27,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QDesktopServices,
+    QImage,
     QIcon,
     QKeySequence,
     QPainter,
@@ -53,6 +54,7 @@ from PySide6.QtWidgets import (
     QGraphicsEllipseItem,
     QGraphicsItem,
     QGraphicsPathItem,
+    QGraphicsRectItem,
     QGraphicsPolygonItem,
     QGraphicsScene,
     QGraphicsSimpleTextItem,
@@ -89,6 +91,8 @@ from PySide6.QtWidgets import (
 )
 
 from openarchsp import theme
+from openarchsp.report import ENVELOPE_COLOR, FORWARD_COLOR, LIMIT_COLOR, REVERSE_COLOR, PathFindings, ReportDialog, ReportOptions
+from openarchsp.logs import AUTOSAVE_DIR, LOG_DIR, log, setup_logging
 from openarchsp.playback import PlaybackScale, ScaleMark, interpolated_poses, smooth_wheel_angles
 from openarchsp.parking import (
     ANGLED, LAYOUTS, NINETY, PARALLEL, DesignEnvelope, EnvelopeTemplate, ParkingLot, default_aisle_m,
@@ -355,7 +359,7 @@ class DrawingView(QGraphicsView):
         self.setBackgroundBrush(QColor("#1b1d20"))
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setMouseTracking(True)
-        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
 
@@ -1130,6 +1134,8 @@ class MainWindow(QMainWindow):
         self._sketch_cursor = None
         self._fillet_lines: list[str] = []
         self.parking_grip_items: list[object] = []
+        self.sketch_grip_items: list[object] = []
+        self._snap_hit = None
         self._properties_shown = None
         self._parking_start: tuple[float, float] | None = None
         self.project_path: Path | None = None
@@ -1237,6 +1243,15 @@ class MainWindow(QMainWindow):
         self._scene_recolor_timer.setSingleShot(True)
         self._scene_recolor_timer.setInterval(40)
         self._scene_recolor_timer.timeout.connect(self._recolor_scene)
+        # Autosave every two minutes, and a few seconds after each completed action.
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setInterval(120_000)
+        self._autosave_timer.timeout.connect(self.autosave)
+        self._autosave_timer.start()
+        self._autosave_soon = QTimer(self)
+        self._autosave_soon.setSingleShot(True)
+        self._autosave_soon.setInterval(4_000)
+        self._autosave_soon.timeout.connect(self.autosave)
         saved_theme = QSettings("OpenArch", "OpenArchSweptPaths").value("theme", theme.DARK)
         self.apply_theme(saved_theme if saved_theme in (theme.DARK, theme.LIGHT) else theme.DARK,
                          remember=False)
@@ -2384,8 +2399,7 @@ class MainWindow(QMainWindow):
         self.sketch_actions: dict[str, QAction] = {}
         sketch_group = QActionGroup(self)
         sketch_group.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
-        icons = {"line": "sketch-line", "rect": "sketch-rect", "polygon_in": "sketch-polygon-in",
-                 "polygon_out": "sketch-polygon-out", "circle": "sketch-circle", "arc_3pt": "sketch-arc-3pt",
+        icons = {"line": "sketch-line", "rect": "sketch-rect", "circle": "sketch-circle", "arc_3pt": "sketch-arc-3pt",
                  "arc_centre": "sketch-arc-centre", "arc_tangent": "sketch-arc-tangent",
                  "fillet": "sketch-fillet", "spline": "sketch-spline", "ellipse": "sketch-ellipse",
                  "ellipse_partial": "sketch-ellipse-partial", "pick": "sketch-pick"}
@@ -2397,13 +2411,15 @@ class MainWindow(QMainWindow):
             action.toggled.connect(lambda on, k=key: self._sketch_tool_toggled(k, on))
             sketch_group.addAction(action)
             self.sketch_actions[key] = action
-        self.sketch_sides = QSpinBox()
-        self.sketch_sides.setRange(3, 64)
-        self.sketch_sides.setValue(6)
-        self.sketch_sides.setPrefix("n ")
-        self.sketch_sides.setToolTip("Number of sides for the polygon tools")
-        self.sketch_sides.setAccessibleName("Polygon sides")
-        ribbon_grid(project_setup, "Draw", [*self.sketch_actions.values(), self.sketch_sides],
+        self.snap_action = QAction(action_icon("snap"), "Snap to points", self)
+        self.snap_action.setCheckable(True)
+        self.snap_action.setChecked(True)
+        self.snap_action.setToolTip("Snap to the ends, vertices and centres of sketch and underlay lines")
+        self.ortho_action = QAction(action_icon("ortho"), "Ortho", self)
+        self.ortho_action.setCheckable(True)
+        self.ortho_action.setToolTip("Draw and stretch only horizontally or vertically · hold Shift to switch "
+                                     "Ortho on or off while drawing")
+        ribbon_grid(project_setup, "Draw", [*self.sketch_actions.values(), self.snap_action, self.ortho_action],
                     rows=3, labels=False, columns_first=False, columns=5)
 
         group = ribbon_group(project_setup, "Underlay")
@@ -2501,7 +2517,12 @@ class MainWindow(QMainWindow):
         insert_action.setIconText("Insert")
         delete_waypoints_action.setIconText("Delete")
         clear_action.setIconText("Clear")
-        ribbon_grid(path_tab, "Waypoints", [insert_action, delete_waypoints_action, clear_action])
+        self.add_next_point_action = QAction(action_icon("add-point"), "Add next point", self)
+        self.add_next_point_action.setIconText("Add next")
+        self.add_next_point_action.setToolTip("Continue a finished path: click to add waypoints after its last one")
+        self.add_next_point_action.triggered.connect(self.continue_path)
+        ribbon_grid(path_tab, "Waypoints", [self.add_next_point_action, insert_action,
+                                            delete_waypoints_action, clear_action])
 
         self.path_combo = QComboBox()
         self.path_combo.setMinimumContentsLength(12)
@@ -2663,6 +2684,16 @@ class MainWindow(QMainWindow):
         help_menu.addAction(self.auto_update_action)
         start_action = help_menu.addAction("Getting started")
         start_action.triggered.connect(self._show_start_screen)
+        help_menu.addSeparator()
+        logs_action = help_menu.addAction("Open log folder")
+        logs_action.setToolTip("Session logs, kept in the temp folder to help develop the app")
+        logs_action.triggered.connect(lambda: self._open_folder(LOG_DIR))
+        autosave_action = help_menu.addAction("Open autosave folder")
+        autosave_action.triggered.connect(lambda: self._open_folder(AUTOSAVE_DIR))
+
+    def _open_folder(self, folder: Path) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def _mirror_checkbox(self, checkbox: QCheckBox, icon: str, text: str) -> QAction:
         """A ribbon toggle that stays in step with a Display panel checkbox."""
@@ -2685,6 +2716,7 @@ class MainWindow(QMainWindow):
             self.load_drawing(filename)
 
     def load_drawing(self, filename: str) -> None:
+        log.info("Open %s", filename)
         path = Path(filename)
         if not self._confirm_replace():
             return
@@ -2750,6 +2782,8 @@ class MainWindow(QMainWindow):
         self.underlay_items.clear()
         self.sketch_items.clear()
         self.sketch_preview_items.clear()
+        self.sketch_grip_items = []
+        self._snap_marker = None
         self.cancel_pick_tool()
         self.cancel_sketch_tool()
         self.sketch_elements = list(project.sketch) if project else []
@@ -2863,6 +2897,10 @@ class MainWindow(QMainWindow):
         self._history_current = after
         if before is not None and before != after:
             self.undo_stack.push(EditCommand(self, label, before, after))
+            log.info("Edit: %s", label)
+            # Autosave shortly after each completed action.
+            if hasattr(self, "_autosave_soon"):
+                self._autosave_soon.start()
 
     def _restore_history(self, state):
         drawing = self.view.drawing_mode and state.active_id == self.active_path_id
@@ -3001,6 +3039,7 @@ class MainWindow(QMainWindow):
             self.cancel_pick_tool()
 
     def begin_pick_tool(self, tool: str) -> None:
+        log.debug("Tool: %s", tool)
         if self.document is None:
             self.cancel_pick_tool()
             return
@@ -3246,17 +3285,46 @@ class MainWindow(QMainWindow):
     def _sketch_tolerance(self) -> float:
         return 8.0 / max(abs(self.view.transform().m11()), 1e-12)
 
-    def _sketch_snap(self, point):
-        """Snap to the nearest end of an existing sketch line."""
+    def _sketch_snap(self, point, *, exclude: str | None = None):
+        """Snap to the nearest point of a sketch or underlay line, if within reach."""
+        self._snap_hit = None
+        if not self.snap_action.isChecked():
+            return point
         tol = self._sketch_tolerance()
         best, best_d = point, tol
-        for element in self.sketch_elements:
-            ends = [element.points[0], element.points[-1]] if not element.closed else []
-            for end in ends:
-                d = math.dist(end, point)
-                if d < best_d:
-                    best, best_d = end, d
+        for target in sketching.snap_targets(e for e in self.sketch_elements if e.id != exclude):
+            d = math.dist(target, point)
+            if d < best_d:
+                best, best_d = target, d
+        if self.background_entities:
+            hit = self._ensure_underlay_index().nearest_vertex(QPointF(point[0], -point[1]), best_d)
+            if hit is not None:
+                best = (hit.x(), -hit.y())
+        if best is not point:
+            self._snap_hit = best
         return best
+
+    def _ortho(self, point, anchor):
+        """Square ``point`` up to ``anchor`` when Ortho is on (Shift swaps it)."""
+        if anchor is None:
+            return point
+        shift = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if self.ortho_action.isChecked() == shift:
+            return point
+        dx, dy = point[0] - anchor[0], point[1] - anchor[1]
+        return (point[0], anchor[1]) if abs(dx) >= abs(dy) else (anchor[0], point[1])
+
+    def _place_point(self, point, anchor=None, *, exclude=None):
+        """A clicked or dragged point after Ortho and snapping."""
+        squared = self._ortho(point, anchor)
+        snapped = self._sketch_snap(squared, exclude=exclude)
+        if snapped is not squared and anchor is not None and squared is not point:
+            # Keep the square direction: only snap along it.
+            if abs(squared[1] - anchor[1]) < 1e-12:
+                snapped = (snapped[0], anchor[1])
+            elif abs(squared[0] - anchor[0]) < 1e-12:
+                snapped = (anchor[0], snapped[1])
+        return snapped
 
     def _sketch_tool_toggled(self, tool: str, on: bool) -> None:
         if on:
@@ -3265,6 +3333,7 @@ class MainWindow(QMainWindow):
             self.cancel_sketch_tool()
 
     def begin_sketch_tool(self, tool: str) -> None:
+        log.debug("Tool: %s", tool)
         if self.document is None:
             self.cancel_sketch_tool()
             return
@@ -3363,11 +3432,13 @@ class MainWindow(QMainWindow):
             trimmed_a, trimmed_b, arc = result
             self.sketch_elements = [e for e in self.sketch_elements if e.id not in self._fillet_lines]
             self._fillet_lines = []
-            self._add_sketch([SketchElement.new("line", trimmed_a), SketchElement.new("line", trimmed_b),
-                              SketchElement.new("fillet", arc)], "Fillet arc")
+            middle = arc[len(arc) // 2]
+            self._add_sketch([SketchElement.build("line", trimmed_a), SketchElement.build("line", trimmed_b),
+                              SketchElement.build("fillet", [arc[0], arc[-1], middle])], "Fillet arc")
             self._sketch_prompt()
             return
-        point = self._sketch_snap(point)
+        anchor = self._sketch_clicks[-1] if self._sketch_clicks else None
+        point = self._place_point(point, anchor)
         if tool == "arc_tangent" and not self._sketch_clicks:
             tol = self._sketch_tolerance()
             for element in reversed(self.sketch_elements):
@@ -3382,11 +3453,11 @@ class MainWindow(QMainWindow):
         self._sketch_clicks.append(point)
         needed = SKETCH_CLICKS.get(tool)
         if needed is not None and len(self._sketch_clicks) >= needed:
-            made = sketching.shape(tool, self._sketch_clicks, sides=self.sketch_sides.value(),
-                                   tangent=self._sketch_tangent)
-            if made is not None and len(made[0]) >= 2:
-                points, closed = made
-                self._add_sketch([SketchElement.new(tool, points, closed)], SKETCH_TOOLS[tool])
+            params = tuple(self._sketch_tangent) if tool == "arc_tangent" and self._sketch_tangent else ()
+            element = SketchElement.build(tool, self._sketch_clicks, params)
+            if element is not None and len(element.points) >= 2:
+                points = element.points
+                self._add_sketch([element], SKETCH_TOOLS[tool])
                 if tool in ("line", "arc_tangent"):
                     # Lines and tangent arcs chain on from the last end.
                     end = points[-1]
@@ -3399,15 +3470,17 @@ class MainWindow(QMainWindow):
 
     def _sketch_moved(self, x: float, y: float) -> None:
         if self._sketch_tool:
-            self._sketch_cursor = (x, y) if self._sketch_tool == "fillet" else self._sketch_snap((x, y))
+            anchor = self._sketch_clicks[-1] if self._sketch_clicks else None
+            self._sketch_cursor = (x, y) if self._sketch_tool in ("fillet", "pick") else \
+                self._place_point((x, y), anchor)
             self._render_sketch_preview()
 
     def _sketch_finished(self) -> None:
         tool = self._sketch_tool
         if tool == "spline" and len(self._sketch_clicks) >= 2:
-            points, _closed = sketching.shape("spline", self._sketch_clicks)
+            element = SketchElement.build("spline", self._sketch_clicks)
             self._sketch_clicks = []
-            self._add_sketch([SketchElement.new("spline", points)], "Spline")
+            self._add_sketch([element], "Spline")
             self._sketch_prompt()
             self._render_sketch_preview()
             return
@@ -3474,10 +3547,94 @@ class MainWindow(QMainWindow):
             item.setPen(pen)
             item.setZValue(30)
             item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
-            item.setToolTip(f"{SKETCH_TOOLS.get(element.kind, 'Line')} · {element.length():.2f}")
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable)
+            item.on_moved = self._sketch_body_moved
+            item.setToolTip(f"{SKETCH_TOOLS.get(element.kind, 'Line')} · drag to move, "
+                            "select to stretch its points")
             self.view.scene.addItem(item)
             self.sketch_items.append(item)
         self._render_sketch_preview()
+        self._render_sketch_grips()
+
+    def _selected_sketch(self):
+        kind, value = self._selection_target()
+        return self._sketch_by_id(value) if kind == "sketch" else None
+
+    def _render_sketch_grips(self) -> None:
+        """Stretch points on the selected sketch element: ends, vertices, spline points, centres."""
+        if getattr(self, "_sketch_grip_drag", False):
+            return
+        for item in getattr(self, "sketch_grip_items", []):
+            try:
+                if item.scene() is self.view.scene:
+                    self.view.scene.removeItem(item)
+            except RuntimeError:
+                pass
+        self.sketch_grip_items = []
+        element = self._selected_sketch() if self.document is not None else None
+        if element is None or self._sketch_tool:
+            return
+        for role, (x, y) in element.grips():
+            centre = role == "centre"
+            grip = GripItem(role, "square", QPointF(x, -y), self._sketch_grip,
+                            "Drag to move it" if centre else "Drag to stretch this point",
+                            45.0 if centre else 0.0, "#ffd166" if centre else SKETCH_COLOR)
+            grip.setData(1, f"sketch:{element.id}")
+            self.view.scene.addItem(grip)
+            self.sketch_grip_items.append(grip)
+
+    def _replace_sketch(self, element) -> None:
+        for index, existing in enumerate(self.sketch_elements):
+            if existing.id == element.id:
+                self.sketch_elements[index] = element
+                break
+        for item in self.sketch_items:
+            if item.data(1) == f"sketch:{element.id}":
+                item.setPath(self._polyline_path(element.points, element.closed))
+
+    def _sketch_grip(self, role: str, scene_point: QPointF, live: bool) -> None:
+        element = self._sketch_by_id(getattr(self, "_grip_sketch_id", None) or "") or self._selected_sketch()
+        if element is None:
+            return
+        self._grip_sketch_id = element.id
+        point = self._place_point((scene_point.x(), -scene_point.y()), element.anchor_for(role),
+                                  exclude=element.id)
+        changed = element.drag_grip(role, point)
+        self._replace_sketch(changed)
+        if live:
+            self._sketch_grip_drag = True
+            # Keep the other grips on the reshaped element as it moves.
+            positions = dict(changed.grips())
+            for grip in self.sketch_grip_items:
+                if grip.role != role and grip.role in positions:
+                    x, y = positions[grip.role]
+                    grip.setPos(x, -y)
+            self._render_snap_marker()
+            return
+        self._sketch_grip_drag = False
+        self._grip_sketch_id = None
+        self._snap_hit = None
+        self._render_snap_marker()
+        self._render_sketch()
+        for item in self.sketch_items:
+            if item.data(1) == f"sketch:{changed.id}":
+                item.setSelected(True)
+        self._record_edit("Stretch line")
+
+    def _sketch_body_moved(self, item) -> None:
+        tag = item.data(1)
+        element = self._sketch_by_id(tag.split(":", 1)[1]) if isinstance(tag, str) else None
+        if element is None:
+            return
+        dx, dy = item.pos().x(), -item.pos().y()
+        item.setPos(0, 0)
+        moved = element.moved(dx, dy)
+        self._replace_sketch(moved)
+        self._render_sketch()
+        for other in self.sketch_items:
+            if other.data(1) == tag:
+                other.setSelected(True)
+        self._record_edit("Move line")
 
     def _render_sketch_preview(self) -> None:
         for item in self.sketch_preview_items:
@@ -3507,7 +3664,7 @@ class MainWindow(QMainWindow):
                                (result[2], False, SKETCH_COLOR)]
         elif self._sketch_clicks and cursor is not None:
             clicks = self._sketch_clicks + [cursor]
-            made = sketching.shape(tool, clicks, sides=self.sketch_sides.value(), tangent=self._sketch_tangent)
+            made = sketching.shape(tool, clicks, tangent=self._sketch_tangent)
             if made is not None:
                 shapes.append((made[0], made[1], SKETCH_COLOR))
             elif len(clicks) >= 2:
@@ -3522,6 +3679,27 @@ class MainWindow(QMainWindow):
             item.setZValue(120)
             self.view.scene.addItem(item)
             self.sketch_preview_items.append(item)
+        self._render_snap_marker()
+
+    def _render_snap_marker(self) -> None:
+        """A small square on the point the cursor has snapped to."""
+        marker = getattr(self, "_snap_marker", None)
+        hit = getattr(self, "_snap_hit", None)
+        if hit is None or (not self._sketch_tool and not getattr(self, "_sketch_grip_drag", False)):
+            if marker is not None:
+                marker.hide()
+            return
+        if marker is None or marker.scene() is not self.view.scene:
+            marker = QGraphicsRectItem(-5, -5, 10, 10)
+            pen = QPen(QColor("#ffd166"), 1.6)
+            pen.setCosmetic(True)
+            marker.setPen(pen)
+            marker.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            marker.setZValue(160)
+            self.view.scene.addItem(marker)
+            self._snap_marker = marker
+        marker.setPos(hit[0], -hit[1])
+        marker.show()
 
     # Path along a picked line ------------------------------------------------
 
@@ -3623,6 +3801,7 @@ class MainWindow(QMainWindow):
     def _update_properties(self) -> None:
         if not hasattr(self, "properties_stack"):
             return
+        self._render_sketch_grips()
         kind, value = self._selection_target()
         editing_path = bool(self.view.drawing_mode or self.view.placement_stage
                             or getattr(self, "_focused_waypoint", None) is not None)
@@ -3827,6 +4006,7 @@ class MainWindow(QMainWindow):
     # Parking ----------------------------------------------------------------
 
     def _begin_parking_tool(self, tool: str) -> bool:
+        log.debug("Tool: %s", tool)
         if self.document is None:
             return False
         self.cancel_parking_lot()
@@ -4244,7 +4424,11 @@ class MainWindow(QMainWindow):
 
     def _edit_state(self):
         active = self._settings()
-        return (self.units_spin.value(), tuple(
+        extras = (self.snapshot_frame, tuple(l.frozen() for l in self.parking_lots),
+                  tuple(t.frozen() for t in self.envelope_templates),
+                  tuple(sorted(self.site.items())) if self.site else None,
+                  frozenset(self.boundary_handles), frozenset(self.hidden_handles), tuple(self.sketch_elements))
+        return (extras, self.units_spin.value(), tuple(
             (p.id, p.name, p.vehicle_id, p.color, tuple(p.points), tuple(p.reverse_segments), tuple(p.vehicle_stations),
              active if p.id == self.active_path_id else p.settings, PathPose.of(p),
              self.vehicle_geometries.get(p.vehicle_id)) for p in self.swept_paths
@@ -4270,8 +4454,19 @@ class MainWindow(QMainWindow):
             target = Path(filename)
             if target.suffix.lower() != ".oasp":
                 target = target.with_suffix(".oasp")
+        if not self._write_project(target):
+            return False
+        self.project_path = target
+        self.undo_stack.setClean()
+        self._saved_state = self._edit_state()
+        self.setWindowTitle(f"{target.name} | OpenArch Swept Paths")
+        self.status.showMessage(f"Project saved to {target}")
+        log.info("Saved project %s", target)
+        return True
+
+    def _current_project(self) -> Project:
         self.active_path.settings = self._settings()
-        project = Project(self.swept_paths, self.active_path_id, self.units_spin.value(),
+        return Project(self.swept_paths, self.active_path_id, self.units_spin.value(),
                           self.vehicle_definitions, self.vehicle_geometries,
                           {k: c.isChecked() for k, c in self._display_controls().items()},
                           [self.clearance_layer_list.item(i).text() for i in range(self.clearance_layer_list.count())
@@ -4280,17 +4475,44 @@ class MainWindow(QMainWindow):
                           list(self.envelope_templates), dict(self.site) if self.site else None,
                           sorted(self.boundary_handles), sorted(self.hidden_handles),
                           list(self.sketch_elements))
+
+    def _write_project(self, target: Path, *, quiet: bool = False) -> bool:
         try:
-            save_project(target, self._background_file, project)
+            save_project(target, self._background_file, self._current_project())
         except Exception as error:
-            QMessageBox.critical(self, "Could not save project", str(error))
+            log.exception("Saving %s failed", target)
+            if not quiet:
+                QMessageBox.critical(self, "Could not save project", str(error))
             return False
-        self.project_path = target
-        self.undo_stack.setClean()
-        self._saved_state = self._edit_state()
-        self.setWindowTitle(f"{target.name} | OpenArch Swept Paths")
-        self.status.showMessage(f"Project saved to {target}")
         return True
+
+    def autosave(self) -> None:
+        """Save unsaved work: into the project file once it has one, else to the autosave folder."""
+        if self.document is None or self._history_restoring or self._edit_state() == self._saved_state:
+            return
+        if self.view.busy() and not self.view.drawing_mode:
+            # Wait for the tool to finish its action.
+            self._autosave_soon.start()
+            return
+        if self.project_path is not None:
+            if self._write_project(self.project_path, quiet=True):
+                self.undo_stack.setClean()
+                self._saved_state = self._edit_state()
+                stamp = datetime.datetime.now().strftime("%H:%M")
+                self.status.showMessage(f"Autosaved {self.project_path.name} at {stamp}", 4000)
+                log.info("Autosaved %s", self.project_path)
+            return
+        try:
+            AUTOSAVE_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        stem = self.drawing_path.stem if self.drawing_path else "drawing"
+        target = AUTOSAVE_DIR / f"{stem}-autosave.oasp"
+        if self._write_project(target, quiet=True):
+            self._autosave_path = target
+            stamp = datetime.datetime.now().strftime("%H:%M")
+            self.status.showMessage(f"Autosaved a recovery copy at {stamp} · save the project to keep it", 4000)
+            log.info("Autosaved recovery copy %s", target)
 
     @staticmethod
     def _units_per_metre(unit_code: int) -> float:
@@ -5194,7 +5416,7 @@ class MainWindow(QMainWindow):
             self._preview_generation += 1
             self._hover_point = None
             self._render_hover_cursor()
-            self.view.setDragMode(QGraphicsView.DragMode.NoDrag)
+            self.view.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
             self.status.showMessage("Path edit mode off · Drag nodes to edit · Middle-drag pans · Wheel zooms")
         self._update_export_state()
         if not enabled:
@@ -5221,6 +5443,28 @@ class MainWindow(QMainWindow):
         self._update_export_state()
         self.status.showMessage(f"{self._route_label()}: {len(self.route_points)} points")
         self._queue_live_preview()
+
+    def continue_path(self) -> None:
+        """Pick up a stopped path again: new clicks add waypoints after the last one."""
+        if self.document is None or not self._has_active_path():
+            return
+        if not self.route_points:
+            self.status.showMessage("Place the vehicle first (Path › Place vehicle), then add points", 5000)
+            return
+        if self.view.drawing_mode:
+            self.status.showMessage("Already adding points · click to add the next waypoint", 4000)
+            return
+        self.cancel_sketch_tool()
+        self.cancel_pick_tool()
+        self.cancel_parking_lot()
+        self._set_waypoint_focus(len(self.route_points) - 1)
+        self.draw_action.setChecked(True)
+        self.set_drawing_mode(True)
+        log.info("Continue path %s from waypoint %d", self.active_path.name, len(self.route_points))
+        self.status.showMessage(
+            f"{self.active_path.name}: click to add the next waypoint after waypoint "
+            f"{len(self.route_points)} · Enter or double-click to finish"
+        )
 
     def arm_waypoint_insert(self) -> None:
         if self.view.drawing_mode or self.view.position_mode:
@@ -6383,63 +6627,255 @@ class MainWindow(QMainWindow):
         self.status.showMessage(f"Saved drawing copy with swept paths to {target}")
 
     def export_analysis_report(self) -> None:
-        if self.document is None or not self.swept_paths:
-            QMessageBox.information(self, "Export analysis report", "Open a drawing and define a path first.")
+        """Open the report dialog: one page per path, editable Word or PDF, or print."""
+        if self.document is None or not any(len(p.points) >= 2 for p in self.swept_paths):
+            QMessageBox.information(self, "Analysis report", "Open a drawing and define a path first.")
             return
-        source = self.project_path or self.drawing_path or Path.cwd()
-        target, _ = QFileDialog.getSaveFileName(
-            self, "Export path analysis report", str(source.with_suffix(".html")), "HTML report (*.html)"
-        )
-        if not target:
-            return
-        sections = []
-        for path in self.swept_paths:
-            vehicle = self.vehicle_definitions.get(path.vehicle_id)
-            result = path.simulation_result
-            details = [
-                f"<b>Vehicle:</b> {escape(vehicle.name if vehicle else path.vehicle_id)}",
-                f"<b>Direction:</b> {'Reverse' if path.settings and path.settings.reverse else 'Forward'}",
-                f"<b>Waypoints:</b> {len(path.points)}",
-                f"<b>Route stations:</b> {len(path.vehicle_stations)}",
-                f"<b>Dry steering:</b> {'Allowed' if path.settings and path.settings.dry_steering else 'Not allowed'}",
-            ]
-            if result:
-                details.extend([
-                    f"<b>Tracked distance:</b> {result.path_length_m:.2f} m",
-                    f"<b>Maximum articulation:</b> {result.maximum_articulation_deg:.1f}°",
-                    f"<b>Maximum axle off-tracking:</b> {max(result.offtracking_by_axle_m.values(), default=0.0):.2f} m",
-                    f"<b>Maximum steering angle:</b> {max((abs(a) for a in result.steering_angles_deg), default=0.0):.1f}°",
-                    f"<b>Completed:</b> {'Yes' if result.path_complete else 'No'}",
-                    f"<b>Steering rate saturated:</b> {'Yes' if result.steering_rate_saturated else 'No'}",
-                    f"<b>Maximum tracking error:</b> {result.maximum_path_error_m:.2f} m",
-                ])
-            else:
-                details.append("<b>Simulation:</b> No calculated result")
-            clearance = getattr(path, "clearance_summary", None)
-            if clearance:
-                collision_names = ", ".join(escape(str(name)) for name in clearance.get("collision_layers", []))
-                minimum = clearance.get("minimum_clearance_m")
-                details.append(
-                    f"<b>Clearance:</b> {('Intersection with ' + collision_names) if collision_names else (f'{minimum:.2f} m minimum' if minimum is not None else 'No supported geometry found')}"
-                )
-            else:
-                details.append("<b>Clearance:</b> Not checked")
-            sections.append(f"<section><h2>{escape(path.name)}</h2><p>{'<br>'.join(details)}</p></section>")
-        generated = escape(datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"))
-        drawing = escape(self.drawing_path.name if self.drawing_path else "Drawing")
-        content = (
-            "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
-            "<title>OpenArch Swept Paths Analysis</title><style>body{font:15px Segoe UI,Arial;background:#1b1d20;color:#e7eaed;max-width:900px;margin:40px auto;padding:0 24px}h1,h2{color:#8ecb91}section{border:1px solid #42484e;border-radius:8px;padding:8px 20px;margin:18px 0}p{line-height:1.8}</style>"
-            f"<h1>OpenArch Swept Paths · Analysis</h1><p>{self._site_report_lines()}<b>Base drawing:</b> {drawing}<br><b>Generated:</b> {generated}</p>"
-            + "".join(sections)
-            + "<small>Clearance checks cover supported CAD entities on selected layers. Verify vehicle assumptions and source geometry before design decisions.</small>"
-        )
+        self.active_path.settings = self._settings()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            Path(target).write_text(content, encoding="utf-8")
-        except OSError as error:
-            QMessageBox.critical(self, "Could not export report", str(error))
-            return
-        self.status.showMessage(f"Exported analysis report to {target}")
+            options = getattr(self, "_report_options", None) or ReportOptions()
+            if not options.title:
+                street = (self.site or {}).get("street", "")
+                options.title = f"{street} | Swept path analysis" if street else "Swept path analysis"
+            if not options.subtitle:
+                options.subtitle = self.drawing_path.stem if self.drawing_path else ""
+            if not options.sources and self.drawing_path:
+                options.sources = f"{self.drawing_path.name}; OpenArch Swept Paths {__version__}"
+            paths = []
+            for path in self.swept_paths:
+                if len(path.points) < 2:
+                    continue
+                findings = self._path_findings(path, options)
+                previous = {f.path_id: f for f in getattr(self, "_report_findings", [])}.get(path.id)
+                if previous is not None:
+                    findings.include, findings.status = previous.include, previous.status
+                    findings.heading, findings.findings = previous.heading, previous.findings
+                else:
+                    findings.status, findings.heading = findings.suggested_status(options)
+                    findings.findings = findings.suggested_findings(options)
+                paths.append(findings)
+            vehicles = sorted({f.vehicle for f in paths})
+        finally:
+            QApplication.restoreOverrideCursor()
+        target = (self.project_path or self.drawing_path or Path.cwd() / "report").with_name(
+            ((self.project_path or self.drawing_path).stem if (self.project_path or self.drawing_path) else "report")
+            + " - swept path analysis")
+        dialog = ReportDialog(self, options, paths, vehicles, target)
+        log.info("Report dialog for %d paths", len(paths))
+        dialog.exec()
+        self._report_options = dialog.collect()
+        self._report_findings = paths
+
+    def _path_findings(self, path, options: ReportOptions) -> PathFindings:
+        """Measure one path for the report: moves, boundary gap, lines crossed, drawing."""
+        from shapely.geometry import LineString, MultiLineString
+        from shapely.strtree import STRtree
+
+        units = self.units_spin.value()
+        settings = path.settings or self._settings()
+        geometry = self.vehicle_geometries.get(path.vehicle_id)
+        vehicle = self.vehicle_definitions.get(path.vehicle_id)
+        name = vehicle.name if vehicle else path.vehicle_id
+        try:
+            result, envelope = calculate_path(path.points, geometry, settings, units, False,
+                                              path.reverse_segments, PathPose.of(path))
+        except Exception:  # noqa: BLE001 - reported as an incomplete path
+            log.exception("Report calculation failed for %s", path.name)
+            result, envelope = None, None
+        # Moves: legs between full stops, each in its gear.
+        count = len(path.points)
+        stops = sorted(i for i in path.full_stops if 0 < i < count - 1)
+        starts = [0] + stops
+        gears = []
+        for start in starts:
+            reverse = path.reverse_segments[start] if start < len(path.reverse_segments) else settings.reverse
+            gears.append("R" if reverse else "F")
+        legs_points = []
+        if result is not None and result.steer_axle_path:
+            steer = [(x * units, y * units) for x, y in result.steer_axle_path]
+            leg = [steer[0]]
+            for a, b in zip(steer, steer[1:]):
+                if math.dist(a, b) < 1e-9:
+                    legs_points.append(leg)
+                    leg = [b]
+                else:
+                    leg.append(b)
+            legs_points.append(leg)
+        else:
+            bounds = [0] + stops + [count - 1]
+            legs_points = [path.points[a:b + 1] for a, b in zip(bounds, bounds[1:])]
+        lines_by_handle = self._report_underlay_lines()
+        boundary_lines = [lines_by_handle[h] for h in self.boundary_handles if h in lines_by_handle]
+        boundary_gap = None
+        boundary_crossed = False
+        crossed = 0
+        line_gap = None
+        if envelope is not None and not envelope.is_empty:
+            if boundary_lines:
+                boundaries = MultiLineString([g for line in boundary_lines for g in getattr(line, "geoms", [line])])
+                boundary_crossed = envelope.intersects(boundaries) and envelope.intersection(boundaries).length > 1e-6
+                boundary_gap = 0.0 if boundary_crossed else envelope.distance(boundaries) / units
+            others = [line for handle, line in lines_by_handle.items()
+                      if handle not in self.boundary_handles and handle not in self.hidden_handles]
+            if others:
+                tree = STRtree(others)
+                near = envelope.buffer(10.0 * units)
+                gaps = []
+                for index in tree.query(near):
+                    line = others[int(index)]
+                    if envelope.intersects(line) and envelope.intersection(line).length > 1e-6:
+                        crossed += 1
+                    else:
+                        gaps.append(envelope.distance(line) / units)
+                line_gap = min(gaps) if gaps else None
+        image = self._report_image(path, envelope, legs_points, gears, options.test_gap_m * units)
+        key = []
+        if "F" in gears:
+            key.append("Forward movement")
+        if "R" in gears:
+            key.append("Reverse movement")
+        if envelope is not None:
+            key += ["Vehicle body swept envelope", "Body plus test clearance"]
+        if boundary_lines:
+            key.append("Site boundary")
+        if self.sketch_elements:
+            key.append("Sketch lines")
+        if self.parking_lots:
+            key.append("Parking bays")
+        if self.envelope_templates or (self.parking_lots and self.lot_envelopes_action.isChecked()):
+            key.append("Design envelope (AS/NZS 2890.1 Fig 5.2)")
+        if geometry is not None:
+            lead = geometry.units[0] if getattr(geometry, "units", None) else None
+            details = f"{name}"
+            if vehicle is not None:
+                details += f" · {vehicle.length_m:.2f} m long, {vehicle.width_m:.2f} m wide"
+            wheelbase = getattr(geometry, "steer_axle_m", None)
+            if wheelbase:
+                details += f" · wheelbase {wheelbase:.2f} m"
+            max_steer = min(settings.steering_limit, getattr(geometry, "max_steer_deg", settings.steering_limit))
+            turning = (f"{settings.corner_radius:.2f} m waypoint turn radius · steering limit {max_steer:.0f}°")
+            if wheelbase and max_steer > 0:
+                turning += f" · minimum steer-axle radius {wheelbase / math.sin(math.radians(max_steer)):.2f} m"
+            del lead
+        else:
+            details = f"{name} · {settings.length:.2f} m long, {settings.width:.2f} m wide (rigid body)"
+            turning = f"{settings.corner_radius:.2f} m waypoint turn radius"
+        return PathFindings(
+            path.id, path.name, name, details, turning, len(gears), "-".join(gears) if len(gears) > 1 else gears[0],
+            result.path_length_m if result is not None else None, boundary_gap, boundary_crossed, crossed,
+            line_gap, "R" in gears, "F" in gears, image, key,
+            complete=bool(result.path_complete) if result is not None else envelope is not None,
+        )
+
+    def _report_underlay_lines(self) -> dict:
+        """Underlay entities as shapely lines in drawing units, by DXF handle."""
+        cached = getattr(self, "_report_lines_cache", None)
+        if cached is not None and cached[0] is self.document:
+            return cached[1]
+        from shapely.geometry import LineString, MultiLineString
+
+        lines = {}
+        for handle, shape in self.background_entities:
+            parts = []
+            for polygon in shape.toSubpathPolygons():
+                coords = [(p.x(), -p.y()) for p in polygon]
+                if len(coords) >= 2:
+                    parts.append(LineString(coords))
+            if parts:
+                lines[handle] = parts[0] if len(parts) == 1 else MultiLineString(parts)
+        self._report_lines_cache = (self.document, lines)
+        return lines
+
+    def _report_image(self, path, envelope, legs, gears, test_gap: float) -> QImage | None:
+        """The path drawn over the site: underlay, boundaries, sketch and parking, then the swept path."""
+        from shapely.geometry import Polygon as ShapelyPolygon
+
+        xs, ys = [], []
+        if envelope is not None and not envelope.is_empty:
+            x0, y0, x1, y1 = envelope.bounds
+            xs += [x0, x1]
+            ys += [y0, y1]
+        for leg in legs:
+            xs += [p[0] for p in leg]
+            ys += [p[1] for p in leg]
+        if not xs:
+            return None
+        units = self.units_spin.value()
+        margin = max(4.0 * units, 0.25 * max(max(xs) - min(xs), max(ys) - min(ys)))
+        source = QRectF(min(xs) - margin, -(max(ys) + margin), (max(xs) - min(xs)) + 2 * margin,
+                        (max(ys) - min(ys)) + 2 * margin)
+        width = 1800
+        height = max(200, min(2400, round(width * source.height() / max(source.width(), 1e-9))))
+        image = QImage(width, height, QImage.Format.Format_ARGB32)
+        image.fill(QColor("white"))
+        keep = set(map(id, self.background_items + self.underlay_items + self.sketch_items + self.parking_items))
+        hidden = []
+        for item in self.view.scene.items():
+            if id(item) not in keep and item.isVisible() and item.parentItem() is None:
+                item.setVisible(False)
+                hidden.append(item)
+        selected = list(self.view.scene.selectedItems())
+        for item in selected:
+            item.setSelected(False)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        try:
+            target = QRectF(0, 0, width, height)
+            self.view.scene.render(painter, target, source, Qt.AspectRatioMode.KeepAspectRatio)
+            # Map drawing coordinates onto the image, as the scene render did.
+            scale = min(width / source.width(), height / source.height())
+            offset_x = (width - source.width() * scale) / 2
+            offset_y = (height - source.height() * scale) / 2
+
+            def to_image(x, y):
+                return QPointF(offset_x + (x - source.left()) * scale, offset_y + (-y - source.top()) * scale)
+
+            def draw_geometry(geometry, fill, outline, width_px):
+                polygons = getattr(geometry, "geoms", [geometry])
+                for polygon in polygons:
+                    if not isinstance(polygon, ShapelyPolygon):
+                        continue
+                    shape = QPainterPath()
+                    for ring in [polygon.exterior, *polygon.interiors]:
+                        points = [to_image(x, y) for x, y in ring.coords]
+                        shape.addPolygon(QPolygonF(points))
+                        shape.closeSubpath()
+                    painter.setBrush(fill)
+                    painter.setPen(QPen(outline, width_px))
+                    painter.drawPath(shape)
+
+            if envelope is not None and not envelope.is_empty:
+                limit = QColor(LIMIT_COLOR)
+                fill = QColor(LIMIT_COLOR)
+                fill.setAlpha(45)
+                draw_geometry(envelope.buffer(test_gap), fill, limit, 2.0)
+                fill = QColor(ENVELOPE_COLOR)
+                fill.setAlpha(70)
+                draw_geometry(envelope, fill, QColor(ENVELOPE_COLOR), 2.0)
+            for leg, gear in zip(legs, gears):
+                if len(leg) < 2:
+                    continue
+                color = QColor(FORWARD_COLOR if gear == "F" else REVERSE_COLOR)
+                painter.setPen(QPen(color, 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPolyline(QPolygonF([to_image(x, y) for x, y in leg]))
+                # Arrowhead at the end of the leg.
+                end, before = to_image(*leg[-1]), to_image(*leg[max(0, len(leg) - 4)])
+                angle = math.atan2(end.y() - before.y(), end.x() - before.x())
+                size = 16
+                head = QPolygonF([end, QPointF(end.x() - size * math.cos(angle - 0.4), end.y() - size * math.sin(angle - 0.4)),
+                                  QPointF(end.x() - size * math.cos(angle + 0.4), end.y() - size * math.sin(angle + 0.4))])
+                painter.setBrush(color)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawPolygon(head)
+        finally:
+            painter.end()
+            for item in hidden:
+                item.setVisible(True)
+            for item in selected:
+                item.setSelected(True)
+        return image
 
     def closeEvent(self, event: object) -> None:
         if not self._confirm_replace():
@@ -6452,6 +6888,7 @@ class MainWindow(QMainWindow):
 
 
 def main() -> None:
+    setup_logging()
     app = QApplication(sys.argv)
     app.setApplicationName("OpenArch Swept Paths")
     app.setWindowIcon(QIcon(str(asset_path("app-icon.svg"))))

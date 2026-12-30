@@ -17,8 +17,6 @@ Point = tuple[float, float]
 TOOLS = {
     "line": "Line",
     "rect": "Rectangle",
-    "polygon_in": "Inscribed polygon",
-    "polygon_out": "Circumscribed polygon",
     "circle": "Circle",
     "arc_3pt": "Start-end-radius arc",
     "arc_centre": "Center-ends arc",
@@ -32,15 +30,13 @@ TOOLS = {
 
 # Clicks each tool needs (None: open-ended, finished with Enter or a right-click).
 CLICKS = {
-    "line": 2, "rect": 2, "polygon_in": 2, "polygon_out": 2, "circle": 2, "arc_3pt": 3,
+    "line": 2, "rect": 2, "circle": 2, "arc_3pt": 3,
     "arc_centre": 3, "arc_tangent": 2, "ellipse": 3, "ellipse_partial": 3, "spline": None,
 }
 
 PROMPTS = {
     "line": ("Click the start of the line", "Click the end · lines chain on · Esc or right-click stops"),
     "rect": ("Click a corner", "Click the opposite corner"),
-    "polygon_in": ("Click the centre", "Click a corner (inscribed in the circle)"),
-    "polygon_out": ("Click the centre", "Click the middle of a side (circumscribed round the circle)"),
     "circle": ("Click the centre", "Click a point on the circle"),
     "arc_3pt": ("Click the start of the arc", "Click the end of the arc", "Click a point on the arc to set its radius"),
     "arc_centre": ("Click the centre", "Click the start of the arc", "Click the end of the arc"),
@@ -53,26 +49,137 @@ PROMPTS = {
 }
 
 
+# Older names kept so projects drawn with them still open.
+LEGACY_TOOLS = {"polygon_in": "Inscribed polygon", "polygon_out": "Circumscribed polygon",
+                "pick": "Picked line"}
+
+
+def _pts(values) -> tuple[Point, ...]:
+    return tuple((float(x), float(y)) for x, y in values)
+
+
 @dataclass(frozen=True)
 class SketchElement:
+    """One drawn element.
+
+    ``controls`` are the points that define it (a line's ends, a circle's
+    centre and a point on it, a spline's control points ...); ``points`` is
+    the polyline drawn from them. ``params`` holds anything else the shape
+    needs, such as the start direction of a tangent arc.
+    """
+
     id: str
     kind: str
     points: tuple[Point, ...]
     closed: bool = False
+    controls: tuple[Point, ...] = ()
+    params: tuple[float, ...] = ()
 
     @staticmethod
-    def new(kind: str, points, closed: bool = False) -> "SketchElement":
-        return SketchElement(uuid.uuid4().hex, kind, tuple((float(x), float(y)) for x, y in points), closed)
+    def new(kind: str, points, closed: bool = False, controls=None, params=()) -> "SketchElement":
+        points = _pts(points)
+        return SketchElement(uuid.uuid4().hex, kind, points, closed,
+                             _pts(controls) if controls is not None else points, tuple(float(v) for v in params))
+
+    @staticmethod
+    def build(kind: str, controls, params=()) -> "SketchElement | None":
+        """A new element of ``kind`` defined by ``controls``."""
+        made = element_shape(kind, _pts(controls), tuple(params))
+        if made is None:
+            return None
+        points, closed = made
+        return SketchElement(uuid.uuid4().hex, kind, _pts(points), closed, _pts(controls),
+                             tuple(float(v) for v in params))
+
+    def with_controls(self, controls) -> "SketchElement":
+        """The same element reshaped by new control points."""
+        controls = _pts(controls)
+        made = element_shape(self.kind, controls, self.params)
+        if made is None:
+            return self
+        points, closed = made
+        params = self.params
+        return SketchElement(self.id, self.kind, _pts(points), closed, controls, params)
+
+    def moved(self, dx: float, dy: float) -> "SketchElement":
+        return SketchElement(self.id, self.kind, tuple((x + dx, y + dy) for x, y in self.points), self.closed,
+                             tuple((x + dx, y + dy) for x, y in self.controls), self.params)
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "kind": self.kind, "points": [list(p) for p in self.points], "closed": self.closed}
+        data = {"id": self.id, "kind": self.kind, "points": [list(p) for p in self.points], "closed": self.closed}
+        if self.controls and self.controls != self.points:
+            data["controls"] = [list(p) for p in self.controls]
+        if self.params:
+            data["params"] = list(self.params)
+        return data
 
     @staticmethod
     def from_dict(data: dict) -> "SketchElement":
-        points = tuple((float(x), float(y)) for x, y in data["points"])
+        points = _pts(data["points"])
         if len(points) < 2 or not all(math.isfinite(v) for p in points for v in p):
             raise ValueError("Invalid sketch line.")
-        return SketchElement(str(data["id"]), str(data.get("kind", "line")), points, bool(data.get("closed", False)))
+        controls = _pts(data["controls"]) if data.get("controls") else points
+        params = tuple(float(v) for v in data.get("params", ()))
+        kind = str(data.get("kind", "line"))
+        if kind in ("polygon_in", "polygon_out"):
+            kind, controls = "polyline", points
+        return SketchElement(str(data["id"]), kind, points, bool(data.get("closed", False)), controls, params)
+
+    def grips(self) -> list[tuple[str, Point]]:
+        """(role, point) of the stretch points shown when the element is selected.
+
+        A role is a control's index, ``corner:k`` for a rectangle's corners,
+        or ``centre`` to move the whole element.
+        """
+        c = self.controls
+        kind = self.kind
+        if kind == "rect" and len(c) == 2:
+            (x0, y0), (x1, y1) = c
+            return [("corner:0", (x0, y0)), ("corner:1", (x1, y0)), ("corner:2", (x1, y1)), ("corner:3", (x0, y1))]
+        if kind in ("circle", "ellipse", "arc_centre") and c:
+            return [("centre", c[0])] + [(str(i), p) for i, p in enumerate(c) if i > 0]
+        if kind == "ellipse_partial" and len(c) == 3:
+            (ax, ay), (bx, by) = c[0], c[1]
+            return [(str(i), p) for i, p in enumerate(c)] + [("centre", ((ax + bx) / 2, (ay + by) / 2))]
+        return [(str(i), p) for i, p in enumerate(c)]
+
+    def drag_grip(self, role: str, point: Point) -> "SketchElement":
+        """The element after its stretch point ``role`` moves to ``point``."""
+        c = list(self.controls)
+        if role == "centre":
+            if self.kind == "ellipse_partial":
+                (ax, ay), (bx, by) = c[0], c[1]
+                origin = ((ax + bx) / 2, (ay + by) / 2)
+            else:
+                origin = c[0]
+            return self.moved(point[0] - origin[0], point[1] - origin[1])
+        if role.startswith("corner:") and len(c) == 2:
+            k = int(role.split(":")[1])
+            (x0, y0), (x1, y1) = c
+            if k == 0:
+                x0, y0 = point
+            elif k == 1:
+                x1, y0 = point
+            elif k == 2:
+                x1, y1 = point
+            else:
+                x0, y1 = point
+            return self.with_controls([(x0, y0), (x1, y1)])
+        index = int(role)
+        c[index] = point
+        if self.kind == "circle" and index == 1:
+            return self.with_controls(c)
+        return self.with_controls(c)
+
+    def anchor_for(self, role: str) -> Point | None:
+        """The point a stretch is measured from for Ortho (the neighbouring control)."""
+        c = self.controls
+        if not role.isdigit() or len(c) < 2:
+            return None
+        index = int(role)
+        if self.kind in ("circle", "ellipse", "arc_centre"):
+            return c[0]
+        return c[index - 1] if index > 0 else c[1]
 
     def length(self) -> float:
         pts = list(self.points) + ([self.points[0]] if self.closed else [])
@@ -334,3 +441,32 @@ def nearest_on(element: SketchElement, point: Point) -> float:
         t = 0.0 if span < 1e-18 else max(0.0, min(1.0, ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / span))
         best = min(best, math.dist(point, (a[0] + dx * t, a[1] + dy * t)))
     return best
+
+
+def element_shape(kind: str, controls: tuple, params: tuple = ()):
+    """(points, closed) drawn from an element's control points."""
+    if kind in ("line", "pick", "polyline"):
+        return (list(controls), False) if len(controls) >= 2 else None
+    if kind == "fillet":
+        return (arc_3pt(*controls[:3]), False) if len(controls) >= 3 else None
+    if kind == "arc_tangent":
+        tangent = (params[0], params[1]) if len(params) >= 2 else None
+        return shape(kind, list(controls), tangent=tangent)
+    if kind == "spline":
+        return (catmull_rom(list(controls)), False) if len(controls) >= 2 else None
+    return shape(kind, list(controls))
+
+
+def snap_targets(elements) -> list[Point]:
+    """Points the cursor snaps to on sketch elements: ends, vertices and centres."""
+    points: list[Point] = []
+    for element in elements:
+        if element.kind in ("circle", "ellipse", "arc_centre"):
+            points.append(element.controls[0])
+        if element.kind == "rect":
+            points.extend(element.points)
+        elif element.kind in ("line", "pick", "polyline", "spline"):
+            points.extend(element.controls)
+        if not element.closed:
+            points.extend([element.points[0], element.points[-1]])
+    return points

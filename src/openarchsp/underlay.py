@@ -75,3 +75,35 @@ class UnderlayIndex:
                     and r.top() >= rect.top() and r.bottom() <= rect.bottom())
 
         return {h for h in self._near(rect) if within(self.bounds[h])}
+
+    def _vertices(self):
+        """Snap points: ends and corners of the lines (curves give only their ends)."""
+        if getattr(self, "_vertex_grid", None) is not None:
+            return self._vertex_grid
+        grid: dict[tuple[int, int], list[QPointF]] = defaultdict(list)
+        for path in self.paths.values():
+            for polygon in path.toSubpathPolygons():
+                count = polygon.count()
+                if count == 0:
+                    continue
+                points = [polygon.at(i) for i in range(count)] if count <= 48 else \
+                    [polygon.at(0), polygon.at(count - 1)]
+                for p in points:
+                    key = (int((p.x() - self.origin.x()) // self.cell), int((p.y() - self.origin.y()) // self.cell))
+                    grid[key].append(p)
+        self._vertex_grid = grid
+        return grid
+
+    def nearest_vertex(self, point: QPointF, tolerance: float) -> QPointF | None:
+        grid = self._vertices()
+        cx = int((point.x() - self.origin.x()) // self.cell)
+        cy = int((point.y() - self.origin.y()) // self.cell)
+        reach = max(1, int(tolerance // self.cell) + 1)
+        best, best_d = None, tolerance
+        for x in range(cx - reach, cx + reach + 1):
+            for y in range(cy - reach, cy + reach + 1):
+                for p in grid.get((x, y), ()):
+                    d = math.hypot(p.x() - point.x(), p.y() - point.y())
+                    if d <= best_d:
+                        best, best_d = p, d
+        return best

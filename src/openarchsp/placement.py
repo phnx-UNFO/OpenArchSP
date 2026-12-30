@@ -924,6 +924,12 @@ class HitPathItem(QGraphicsPathItem):
         if tag:
             self.setData(1, tag)
 
+    def mouseReleaseEvent(self, event) -> None:
+        super().mouseReleaseEvent(event)
+        moved = getattr(self, "on_moved", None)
+        if moved is not None and (abs(self.pos().x()) > 1e-12 or abs(self.pos().y()) > 1e-12):
+            moved(self)
+
     def _scene_per_pixel(self) -> float:
         scene = self.scene()
         views = scene.views() if scene is not None else []

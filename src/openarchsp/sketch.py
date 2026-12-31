@@ -178,6 +178,38 @@ class SketchElement:
             return c[0]
         return c[index - 1] if index > 0 else c[1]
 
+    def dimensions(self) -> list[tuple[str, str, float, Point, Point, bool]]:
+        """(name, prefix, length, from, to, editable) of the sizes shown beside the element."""
+        c, pts = self.controls, self.points
+        if self.kind == "rect" and len(pts) == 4:
+            return [("width", "", math.dist(pts[0], pts[1]), pts[0], pts[1], True),
+                    ("height", "", math.dist(pts[1], pts[2]), pts[1], pts[2], True)]
+        if self.kind in ("circle", "arc_centre") and len(c) >= 2:
+            return [("radius", "R ", math.dist(c[0], c[1]), c[0], c[1], True)]
+        if len(pts) == 2:
+            return [("length", "", math.dist(*pts), pts[0], pts[1], len(c) == 2)]
+        middle = max(1, len(pts) // 2)
+        return [("total", "L ", self.length(), pts[middle - 1], pts[middle], False)]
+
+    def with_dimension(self, name: str, value: float) -> "SketchElement":
+        """The element with one of its ``dimensions`` set, keeping its first point where it is."""
+        if value <= 0 or len(self.controls) < 2:
+            return self
+        c = list(self.controls)
+        (x0, y0), (x1, y1) = c[0], c[1]
+        if name == "width":
+            c[1] = (x0 + math.copysign(value, x1 - x0), y1)
+        elif name == "height":
+            c[1] = (x1, y0 + math.copysign(value, y1 - y0))
+        elif name in ("length", "radius"):
+            present = math.dist(c[0], c[1])
+            if present < 1e-12:
+                return self
+            c[1] = (x0 + (x1 - x0) * value / present, y0 + (y1 - y0) * value / present)
+        else:
+            return self
+        return self.with_controls(c)
+
     def length(self) -> float:
         pts = list(self.points) + ([self.points[0]] if self.closed else [])
         return sum(math.dist(a, b) for a, b in zip(pts, pts[1:]))

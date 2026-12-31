@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
@@ -10,7 +11,7 @@ from PySide6.QtGui import QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from openarchsp import theme
-from openarchsp.placement import END_WAYPOINT_COLOR, START_WAYPOINT_COLOR, STOP_WAYPOINT_COLOR, front_wheel_angles
+from openarchsp.placement import END_WAYPOINT_COLOR, START_WAYPOINT_COLOR, STOP_WAYPOINT_COLOR, front_wheel_angles, motion_direction
 
 
 @dataclass(frozen=True)
@@ -37,13 +38,13 @@ class PlaybackScale(QWidget):
         self.position = 0
         self.marks: list[ScaleMark] = []
         self.setMouseTracking(True)
-        self.setMinimumWidth(340)
+        self.setMinimumWidth(180)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Playback scale")
         self.setToolTip("Click or drag to move the vehicle; click a waypoint tick to go to that waypoint")
 
     def sizeHint(self) -> QSize:
-        return QSize(380, 46)
+        return QSize(240, 46)
 
     def set_timeline(self, count: int, marks: list[ScaleMark]) -> None:
         self.count = max(0, count)
@@ -208,3 +209,66 @@ def interpolated_poses(result, u: float):
         dh = math.atan2(math.sin(h1 - h0), math.cos(h1 - h0))
         poses.append(((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t), h0 + dh * t))
     return poses
+
+
+def _travelled(route) -> list[float]:
+    """Distance along ``route`` at each of its points."""
+    along = [0.0]
+    for first, second in zip(route, route[1:]):
+        along.append(along[-1] + math.dist(first, second))
+    return along
+
+
+def position_on_route(result, fraction: float) -> float:
+    """Fractional pose position a share ``fraction`` of the way along the driven route."""
+    along = _travelled(result.steer_axle_path)
+    target = max(0.0, min(1.0, fraction)) * along[-1]
+    index = max(0, min(bisect_right(along, target) - 1, len(along) - 2))
+    step = along[index + 1] - along[index]
+    return index + (min(1.0, (target - along[index]) / step) if step > 1e-12 else 0.0)
+
+
+def nearest_on_route(route, point) -> tuple[float, float]:
+    """(share of the way along, distance away) of the spot on ``route`` nearest ``point``."""
+    along = _travelled(route)
+    best, station = math.inf, 0.0
+    for index, ((x0, y0), (x1, y1)) in enumerate(zip(route, route[1:])):
+        dx, dy = x1 - x0, y1 - y0
+        t = min(1.0, max(0.0, ((point[0] - x0) * dx + (point[1] - y0) * dy) / max(dx * dx + dy * dy, 1e-12)))
+        away = math.dist(point, (x0 + dx * t, y0 + dy * t))
+        if away < best:
+            best, station = away, along[index] + (along[index + 1] - along[index]) * t
+    return (station / along[-1] if along[-1] > 0 else 0.0), best
+
+
+@dataclass(frozen=True)
+class RoutePose:
+    """How the vehicle stands at one spot on its route."""
+
+    distance_m: float
+    poses: list                       # each unit's (reference point, heading)
+    wheel_angles: tuple[float, float]  # left and right steer wheels, degrees
+    direction: float                  # 1 driving forward, -1 reversing
+
+    @property
+    def heading_deg(self) -> float:
+        return math.degrees(self.poses[0][1]) % 360.0
+
+    @property
+    def steer_deg(self) -> float:
+        return sum(self.wheel_angles) / 2
+
+
+def route_pose(result, fraction: float) -> RoutePose:
+    u = position_on_route(result, fraction)
+    last = len(result.steer_axle_path) - 1
+    low = min(int(u), max(0, last - 1))
+    high = min(low + 1, last)
+    before, after = result.front_wheel_angles_deg[low], result.front_wheel_angles_deg[high]
+    lead = result.units[0]
+    return RoutePose(
+        max(0.0, min(1.0, fraction)) * _travelled(result.steer_axle_path)[-1],
+        interpolated_poses(result, u),
+        tuple(a + (b - a) * (u - low) for a, b in zip(before, after)),
+        motion_direction(lead.reference_points, lead.headings_rad, min(last, round(u))),
+    )

@@ -32,7 +32,7 @@ Actions artifacts are retained for 14 days. A matching version tag publishes per
 
 14. **Selecting a waypoint** draws the vehicle standing there, with its wheels turned as driven (at a full stop, as it sets off). Vehicle bodies have a rounded front bumper and an arrow showing which way they are moving. **Copy path** on the Path tab duplicates the active path.
 15. **Visualisation › Playback** has **Play**, **Pause** and **Stop**. The vehicle halts at each full stop and turns its wheels in place before it sets off again.
-16. **Export › Snapshot** shows a frame marking the area to export; drag it to move it and drag a handle to resize it. It is saved with the project, ready for PDF export.
+16. **Export › Snapshot** shows a frame marking the area to copy; drag it to move it and drag a handle to resize it. **Copy image**, beside it while the frame shows, copies the area to the clipboard as a PNG. The frame is saved with the project.
 17. **Site › Parking lot**: choose 90°, angled (30°–75°) or parallel bays, then click the start and end of the bays' aisle edge. The row turns in 5° steps; hold Shift for 90° steps or Alt to turn it freely. **Edit lot** changes the layout, bay and aisle sizes and side; **AS 2890.1 defaults** resets them. **Place envelope** places the AS/NZS 2890.1 Figure 5.2 parked-car envelope the same way as a vehicle: click to place, move the pointer round the protractor to turn it, click again to fix. **Lot envelopes** shows the envelope in every bay. Check the defaults against the standard for the user class in use.
 18. **View › Appearance** switches between dark and light mode; the choice is remembered.
 19. **Settings › Location** records the country (Australia or New Zealand), site address, lot and deposited plan. It is saved with the project and heads the analysis report. The grey text in empty fields is a made-up example and is never saved.
@@ -52,6 +52,10 @@ Actions artifacts are retained for 14 days. A matching version tag publishes per
 32. **Unsaved work:** closing or opening another drawing asks to save first. Work is autosaved every two minutes and a few seconds after each change: into the project file once it has been saved, otherwise as a recovery copy (Help › Open autosave folder).
 33. **Logs:** each session writes a log to the temp folder (Help › Open log folder) to help develop the app.
 34. **Welcome screen:** lists the last ten drawings and projects; click one to open it.
+35. **Zoom to extents:** double-click the middle mouse button (or **Fit view**) to show all the work: the visible underlay and everything drawn or placed on it.
+36. **Visualisation › Vehicle on route:** point at the route to see the vehicle there with its wheels turned, and click to place it. Click a placed vehicle to select it and Delete to remove it. The Parameters sidebar lists every placed vehicle with its distance along the route, heading, wheel angle and gear. **Finish** keeps the changes and **Discard** puts them back.
+37. **Lengths:** while you draw, the length shows beside the line. Select a drawn line to see it again; type a new length and press Enter to change it. A line keeps its first point; rectangles have a width and a height, circles a radius.
+38. **DXF exports** use the underlay's coordinates and units, so they land on it when imported into Revit or CAD by origin.
 
 The source drawing is never overwritten. Saving a copy of a DWG-based project creates a DXF copy containing the converted base drawing and overlays. DXF units are read when available; unitless files default to metres and expose a drawing-units-per-metre control. DWG conversion uses bundled acadrust (MPL-2.0); see THIRD_PARTY_NOTICES.md. Conversion may not preserve every proprietary/custom object, and the viewer only displays its supported model-space entity types.
 

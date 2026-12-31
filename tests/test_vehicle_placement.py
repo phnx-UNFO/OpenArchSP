@@ -12,10 +12,11 @@ import ezdxf
 from PySide6.QtCore import QPointF, QRectF, QSettings, Qt
 from PySide6.QtGui import QPainterPath
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QGraphicsView, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QGraphicsView, QMessageBox, QTableWidget
 
 from openarchsp.app import MainWindow, WaypointItem
 from openarchsp.placement import END_WAYPOINT_COLOR, START_WAYPOINT_COLOR, STOP_WAYPOINT_COLOR
+from openarchsp.sketch import SketchElement
 from openarchsp.standard_profiles import standard_vehicle_geometries
 from openarchsp.vehicle_kinematics import (
     lead_in_route, simulate_combination, simulate_route, static_combination_poses
@@ -862,6 +863,128 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(w.swept_paths), paths + 1)
 
+    def test_exported_paths_stay_on_a_millimetre_underlay(self):
+        from ezdxf.bbox import extents
+        w = self.window
+        source = self.folder / "mm.dxf"
+        drawing = ezdxf.new()
+        drawing.units = 4
+        drawing.header["$MEASUREMENT"] = 0
+        drawing.modelspace().add_lwpolyline([(900000, 500000), (940000, 500000), (940000, 527000)])
+        drawing.saveas(source)
+        w.load_drawing(str(source))
+        self.assertEqual(w.units_spin.value(), 1000.0)
+        for x in (905000.0, 915000.0, 930000.0):
+            w.add_route_point(x, 510000.0)
+        w.finish_route()
+        w.active_path.vehicle_stations.append(0.5)
+        for base in (False, True):
+            target = self.folder / f"out-{base}.dxf"
+            w._save_route(str(target), include_base=base)
+            made = ezdxf.readfile(target)
+            self.assertEqual(made.units, 4)
+            self.assertEqual(made.header["$MEASUREMENT"], 0)
+            box = extents(made.modelspace())
+            self.assertGreater(box.extmin.x, 890000)
+            self.assertGreater(box.extmin.y, 490000)
+            self.assertLess(box.extmax.x, 950000)
+            self.assertLess(box.extmax.y, 530000)
+            if not base:
+                self.assertLess(made.header["$EXTMAX"][0], 950000)
+
+    def test_zoom_to_extents_covers_all_work(self):
+        w = self.window
+        w._add_sketch([SketchElement.new("line", [(0, 0), (300, 0)])], "Line")
+        bounds = w.view.work_bounds()
+        self.assertGreaterEqual(bounds.right(), 300)
+        self.assertLessEqual(bounds.top(), -40)
+        w.view.scale(9, 9)
+        centre = w.view.viewport().rect().center()
+        QTest.mouseDClick(w.view.viewport(), Qt.MouseButton.MiddleButton, Qt.KeyboardModifier.NoModifier, centre)
+        shown = w.view.mapToScene(w.view.viewport().rect()).boundingRect()
+        self.assertTrue(shown.contains(bounds))
+        self.assertLess(shown.width(), 400)
+
+    def test_vehicle_on_route_previews_and_can_be_discarded(self):
+        w = self.window
+        self.drive()
+        w.calculate_envelope()
+        w.preview_pool.waitForDone()
+        self.app.processEvents()
+        mode = w.ribbon_group_widgets["Visualisation", "Mode"]
+        self.assertTrue(all(widget.isHidden() for widget in mode))
+        w.place_station_action.trigger()
+        self.assertFalse(any(widget.isHidden() for widget in mode))
+        route = w.simulation_result.steer_axle_path
+        x, y = route[len(route) // 2]
+        w.view.positionMoved.emit(x, y)
+        self.assertTrue(w.station_preview_items)
+        w.view.positionMoved.emit(x + 5000, y)
+        self.assertFalse(w.station_preview_items)
+        w.view.positionClicked.emit(x + 5000, y)
+        self.assertEqual(w.active_path.vehicle_stations, [])
+        w.view.positionClicked.emit(x, y)
+        self.assertEqual(len(w.active_path.vehicle_stations), 1)
+        table = w.element_page.widget().findChild(QTableWidget, "stationTable")
+        self.assertEqual(table.item(0, 0).text(), "1")
+        self.assertGreater(float(table.item(0, 1).text()), 0.0)
+        # The vehicle stands where it was clicked.
+        body = next(i for i in w.position_items if i.data(1) == "station:0")
+        self.assertTrue(body.path().contains(QPointF(x, -y)))
+        w.discard_stations_action.trigger()
+        self.assertFalse(w.view.position_mode)
+        self.assertEqual(w.active_path.vehicle_stations, [])
+        self.assertFalse(w.place_station_action.isChecked())
+
+    def test_snapshot_copies_a_png(self):
+        w = self.window
+        self.assertFalse(w.copy_snapshot_action.isVisible())
+        w.snapshot_action.trigger()
+        self.assertTrue(w.copy_snapshot_action.isVisible())
+        w._snapshot_changed((0.0, 0.0, 40.0, 20.0), False)
+        w.copy_snapshot_action.trigger()
+        data = QApplication.clipboard().mimeData()
+        self.assertTrue(data.hasImage())
+        self.assertTrue(bytes(data.data("image/png")).startswith(b"\x89PNG"))
+        image = data.imageData()
+        self.assertAlmostEqual(image.width() / image.height(), 2.0, places=2)
+        self.assertTrue(w.snapshot_item.isVisible())
+        w.snapshot_action.trigger()
+        self.assertFalse(w.copy_snapshot_action.isVisible())
+
+    def test_length_boxes_show_and_change_sizes(self):
+        import math
+        w = self.window
+        w.begin_site_mode("draw", tool="line")
+        w._sketch_clicked(1.0, 30.0)
+        w._sketch_moved(4.0, 34.0)
+        box = w.dimension_boxes[0]
+        self.assertEqual(box.text(), "5.000 m")
+        self.assertTrue(box.isReadOnly())
+        w._sketch_clicked(4.0, 34.0)
+        w.finish_site_mode()
+        self.assertTrue(box.isHidden())
+        w.sketch_items[-1].setSelected(True)
+        self.assertFalse(box.isHidden())
+        self.assertFalse(box.isReadOnly())
+        box.setText("10000 mm")
+        box.returnPressed.emit()
+        line = w.sketch_elements[-1]
+        self.assertEqual(line.points[0], (1.0, 30.0))
+        self.assertAlmostEqual(line.points[1][0], 7.0)
+        self.assertAlmostEqual(line.points[1][1], 38.0)
+        self.assertEqual(w.dimension_boxes[0].text(), "10.000 m")
+        box.setText("nonsense")
+        box.returnPressed.emit()
+        self.assertAlmostEqual(w.sketch_elements[-1].length(), 10.0)
+        w.undo_action.trigger()
+        self.assertAlmostEqual(w.sketch_elements[-1].length(), 5.0)
+        rect = SketchElement.build("rect", [(0, 0), (-4, 3)])
+        self.assertEqual(rect.with_dimension("width", 6).controls[1], (-6, 3))
+        self.assertEqual(rect.with_dimension("height", 5).controls[1], (-4, 5))
+        circle = SketchElement.build("circle", [(0, 0), (0, 2)]).with_dimension("radius", 3)
+        self.assertAlmostEqual(math.dist(circle.points[0], (0, 0)), 3.0)
+
     def test_space_turns_what_is_being_placed(self):
         w = self.window
         step = 5.0 / w.view.transform().m11()      # 5 px in drawing units
@@ -1074,8 +1197,8 @@ class PlacementEditorTests(unittest.TestCase):
         w.preview_pool.waitForDone()
         self.app.processEvents()
         route = w.simulation_result.steer_axle_path
+        w.place_station_action.trigger()
         for part in (0.3, 0.7):
-            w.place_station_action.trigger()
             self.assertTrue(w.view.position_mode)
             w.view.positionClicked.emit(*route[int(len(route) * part)])
         self.assertEqual(len(w.active_path.vehicle_stations), 2)
@@ -1083,7 +1206,6 @@ class PlacementEditorTests(unittest.TestCase):
         # With the tool on, clicking a placed vehicle selects it instead of adding another.
         body = next(i for i in w.position_items if i.data(1) == "station:0")
         centre = body.path().boundingRect().center()
-        w.place_station_action.trigger()
         w.view.positionClicked.emit(centre.x(), -centre.y())
         self.assertEqual(len(w.active_path.vehicle_stations), 2)
         self.assertEqual(w._selection_target(), ("station", "0"))

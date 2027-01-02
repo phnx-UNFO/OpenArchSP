@@ -227,6 +227,10 @@ STOP_TOLERANCE_M = 0.001
 ARRIVAL_LIMIT_M = 0.5
 # With dry steering, the wheels ease from the angle they set off with over this distance.
 DRY_STEER_EASE_M = 1.0
+# Reversing with dry steering, the wheels turn into a curve over twice this distance.
+CURVATURE_EASE_M = 0.9
+# Reversing with dry steering, the wheels turn no more than this per metre travelled.
+REVERSE_STEER_PER_M = math.radians(50)
 # Vertices closer than this to a straight run are dropped from the swept outline.
 OUTLINE_TOLERANCE_M = 0.0002
 
@@ -547,16 +551,16 @@ def _heading_at_distance(
     return start.heading_rad + _wrap_angle(end.heading_rad - start.heading_rad) * fraction
 
 
-def _curvature_at_distance(
+def _eased_curvature(
     distance: float, samples: Sequence[RouteSample], distances: Sequence[float]
 ) -> float:
-    """Curvature of the path at ``distance`` along it; beyond its end it runs straight."""
-    if distance >= distances[-1]:
-        return 0.0
-    index = max(0, min(len(samples) - 2, bisect_right(distances, distance) - 1))
-    start, end = samples[index], samples[index + 1]
-    fraction = max(0.0, (distance - start.distance_m) / (end.distance_m - start.distance_m))
-    return start.curvature_per_m + (end.curvature_per_m - start.curvature_per_m) * fraction
+    """Curvature of the path around ``distance``, evened out so that wheels can follow it.
+
+    Tight corners between close waypoints curve in and out within centimetres.
+    """
+    ahead = _heading_at_distance(distance + CURVATURE_EASE_M, samples, distances)
+    behind = _heading_at_distance(distance - CURVATURE_EASE_M, samples, distances)
+    return _wrap_angle(ahead - behind) / (2 * CURVATURE_EASE_M)
 
 
 def _path_following_steer(
@@ -828,7 +832,7 @@ def simulate_combination(
             desired_steering = _reversing_steer(
                 rear_axle, heading, rear_point,
                 _heading_at_distance(rear_s, target_samples, target_distances),
-                _curvature_at_distance(rear_s, target_samples, target_distances),
+                _eased_curvature(rear_s, target_samples, target_distances),
                 geometry.steer_axle_m, max(1.0, geometry.steer_axle_m / 2),
             )
         elif segment_reverse:
@@ -877,6 +881,9 @@ def simulate_combination(
             eased = min(1.0, (actual_distances[-1] + speed * step_s) / DRY_STEER_EASE_M)
             eased = eased * eased * (3 - 2 * eased)
             next_steering = steering[0] + (desired_steering - steering[0]) * eased
+            if segment_reverse:
+                turn = REVERSE_STEER_PER_M * speed * step_s
+                next_steering = min(steering_angle + turn, max(steering_angle - turn, next_steering))
         else:
             steering_rate = min(max(steering_rate, -maximum_steer_rate), maximum_steer_rate)
             next_steering = steering_angle + steering_rate * step_s

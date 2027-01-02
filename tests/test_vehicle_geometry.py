@@ -73,6 +73,18 @@ class StandardVehicleGeometryTests(unittest.TestCase):
                     if not reverse:
                         self.assertLess(result.maximum_path_error_m, 0.05)
 
+    def test_wheels_turn_gradually_reversing_through_close_waypoints(self) -> None:
+        geometry = standard_vehicle_geometries()["passenger-vehicle-5-2"]
+        result = simulate_route(
+            [(0, 0), (4, 0), (8, 2), (11, 5), (11, 10)], geometry, corner_radius_m=4.356,
+            reverse=True, dry_steering=True,
+        )
+        self.assertTrue(result.path_complete)
+        self.assertLess(math.dist(result.steer_axle_path[-1], (11, 10)), 0.05)
+        angles, rear = result.steering_angles_deg, result.units[0].reference_points
+        for before, after, a, b in zip(angles, angles[1:], rear, rear[1:]):
+            self.assertLessEqual(abs(after - before), 50.5 * math.dist(a, b) + 0.01)
+
     def test_vehicle_that_misses_its_stop_ends_there(self) -> None:
         geometry = standard_vehicle_geometries()["passenger-vehicle-5-2"]
         result = simulate_route(

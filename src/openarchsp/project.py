@@ -310,11 +310,6 @@ def load_project(source: Path, background: Path) -> Project:
             pass_steer = {int(index): float(steer) for index, steer in entry.get("pass_steer", [])}
             if not all(0 < i < len(points) - 1 and math.isfinite(v) for i, v in pass_steer.items()):
                 raise ValueError("Invalid swept path wheel angle.")
-            clearance = entry.get("clearance_summary")
-            if "check" not in entry["settings"] and full_stops:
-                # Saved before paths had a check: one with full stops is a parking manoeuvre.
-                settings = replace(settings, check=PARKING_CHECK)
-                clearance = None
             for key in ("id", "name", "color"):
                 if not isinstance(entry[key], str) or not entry[key]:
                     raise ValueError("Invalid swept path details.")
@@ -322,7 +317,7 @@ def load_project(source: Path, background: Path) -> Project:
                                            entry["color"], points, reverse_segments=reverse_segments,
                                            vehicle_stations=stations,
                                            settings=settings, simulation_scale=units,
-                                           clearance_summary=clearance,
+                                           clearance_summary=entry.get("clearance_summary"),
                                            start_heading_deg=start_heading,
                                            start_steer_deg=start_steer, end_steer_deg=end_steer,
                                            full_stops=full_stops, pass_steer=pass_steer))

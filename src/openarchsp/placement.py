@@ -772,7 +772,7 @@ class SteeringControlsPanel(QWidget):
             self.set_heading(state.heading_deg)
         hint = {
             "start": "Drag the protractor ring on the drawing to turn the vehicle · Shift snaps to 15°.",
-            "stop": "",
+            "stop": "For parking and tight turns, set this path to Parking lot on the Path tab.",
             "end": "The wheel angle is set while stopped and changes the final pose only.",
             "through": "",
         }[state.role]

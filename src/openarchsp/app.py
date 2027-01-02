@@ -5673,7 +5673,10 @@ class MainWindow(QMainWindow):
         self._vehicle_dimensions_changed()
         if not self._path_switching:
             self._load_steering_panel()
-            self.status.showMessage(f"{self.active_path.name}: {CHECK_NAMES[check].lower()}")
+            message = f"{self.active_path.name}: {CHECK_NAMES[check].lower()}"
+            if not rounded and any(self.active_path.reverse_segments):
+                message += " · waypoints reached in reverse now mark the rear axle, so check where they are"
+            self.status.showMessage(message)
 
     def _draw_triggered(self, on: bool) -> None:
         if on and self.document is not None and not self.route_points:

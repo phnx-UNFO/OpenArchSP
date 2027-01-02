@@ -1,5 +1,7 @@
+import json
 import math
 import unittest
+import zipfile
 
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
@@ -121,6 +123,29 @@ class PathEditingTests(_Editor):
         w.undo_action.trigger()
         self.assertEqual(w.active_path.reverse_segments, [False, False, False])
         self.assertEqual(PathPose.of(w.active_path).pass_steer, ((1, 12.0),))
+
+    def test_paths_saved_before_the_checks_keep_their_results(self):
+        w = self.path(check=PASSAGE_CHECK)
+        w._set_waypoint_focus(1)
+        w.steering_panel.reverse_button.click()
+        w.active_path.clearance_summary = {"kept": True}
+        target, older = self.folder / "new.oasp", self.folder / "older.oasp"
+        self.assertTrue(w._write_project(target))
+        with zipfile.ZipFile(target) as source, zipfile.ZipFile(older, "w") as copy:
+            for name in source.namelist():
+                data = source.read(name)
+                if name.endswith(".json"):
+                    manifest = json.loads(data)
+                    for entry in manifest.get("paths", []):
+                        del entry["settings"]["check"], entry["pass_steer"]
+                    data = json.dumps(manifest)
+                copy.writestr(name, data)
+        path = load_project(older, self.folder / "copy.dxf").paths[0]
+        self.assertTrue(path.full_stops)
+        self.assertEqual(path.settings.check, PASSAGE_CHECK)
+        self.assertEqual(path.clearance_summary, {"kept": True})
+        w._set_check(PARKING_CHECK)
+        self.assertIn("rear axle", w.status.currentMessage())
 
     def line_click(self, where, *, double=False):
         view = self.window.view

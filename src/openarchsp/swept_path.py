@@ -11,6 +11,8 @@ from shapely.ops import unary_union
 
 
 Point = tuple[float, float]
+# A rigid body turning on the spot is drawn in steps this small.
+TURN_STEP_RAD = math.radians(1)
 
 
 def swept_spans(poses: Iterable[Polygon]) -> Iterable[Polygon]:
@@ -84,7 +86,7 @@ def swept_footprint(
         previous_heading = segments[index - 1][3]
         next_heading = segments[index][3]
         delta = (next_heading - previous_heading + math.pi) % (2 * math.pi) - math.pi
-        pose_count += max(1, math.ceil(abs(delta) / math.radians(5))) + 1
+        pose_count += max(1, math.ceil(abs(delta) / TURN_STEP_RAD)) + 1
     if pose_count > max_poses:
         raise ValueError(
             "This path is too long for the current sampling interval. "
@@ -103,7 +105,7 @@ def swept_footprint(
         if index < len(segments) - 1:
             next_heading = segments[index + 1][3]
             delta = (next_heading - heading + math.pi) % (2 * math.pi) - math.pi
-            turn_steps = max(1, math.ceil(abs(delta) / math.radians(5)))
+            turn_steps = max(1, math.ceil(abs(delta) / TURN_STEP_RAD))
             for turn_step in range(turn_steps + 1):
                 fraction = turn_step / turn_steps
                 footprints.append(

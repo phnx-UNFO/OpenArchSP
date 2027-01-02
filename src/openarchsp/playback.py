@@ -11,7 +11,7 @@ from PySide6.QtGui import QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from openarchsp import theme
-from openarchsp.placement import END_WAYPOINT_COLOR, START_WAYPOINT_COLOR, STOP_WAYPOINT_COLOR, front_wheel_angles, motion_direction
+from openarchsp.placement import END_WAYPOINT_COLOR, START_WAYPOINT_COLOR, STOP_WAYPOINT_COLOR, motion_direction
 
 
 @dataclass(frozen=True)
@@ -138,61 +138,23 @@ class PlaybackScale(QWidget):
         painter.end()
 
 
-def smooth_wheel_angles(result, geometry, span_m: float = 1.2) -> list[tuple[float, float]]:
-    """Road-wheel angles that follow the curvature of the driven path.
+def driven_wheel_angles(result) -> list[tuple[float, float]]:
+    """Left and right road-wheel angles at each pose while the vehicle is moving.
 
-    The controller's own steering can chatter from pose to pose. For playback
-    the wheels are instead set from the path itself: for a bicycle model with
-    its reference on the rear axle, the steer angle is atan(L · dψ/ds), with ψ
-    the lead unit's heading and s the signed distance travelled. dψ/ds is
-    measured over about ``span_m`` of travel and never across a full stop, so
-    the wheels turn smoothly along the curve.
+    The last pose may hold an angle set after the vehicle has stopped, so it is
+    shown with the angle it arrives with.
     """
-    lead = result.units[0]
-    points, headings = lead.reference_points, lead.headings_rad
-    count = len(points)
-    if geometry is None or count < 3:
-        return list(result.front_wheel_angles_deg)
-    steer = result.steer_axle_path
-    # Legs between full stops (where the steer-axle path repeats a point).
-    breaks = [0] + [i + 1 for i in range(count - 1) if math.dist(steer[i], steer[i + 1]) < 1e-9] + [count]
-    L = geometry.steer_axle_m
-    centre = [0.0] * count
-    for start, end in zip(breaks, breaks[1:]):
-        if end - start < 2:
-            for i in range(start, end):
-                centre[i] = result.steering_angles_deg[i]
-            continue
-        # Cumulative signed distance along the leg.
-        s = [0.0]
-        for i in range(start + 1, end):
-            (x0, y0), (x1, y1) = points[i - 1], points[i]
-            h = headings[i - 1]
-            s.append(s[-1] + (x1 - x0) * math.cos(h) + (y1 - y0) * math.sin(h))
-        for i in range(start, end):
-            k = i - start
-            lo, hi = k, k
-            while lo > 0 and abs(s[k] - s[lo]) < span_m / 2:
-                lo -= 1
-            while hi < len(s) - 1 and abs(s[hi] - s[k]) < span_m / 2:
-                hi += 1
-            ds = s[hi] - s[lo]
-            if abs(ds) < 1e-6:
-                centre[i] = centre[i - 1] if i > start else result.steering_angles_deg[i]
-                continue
-            dpsi = math.atan2(math.sin(headings[start + hi] - headings[start + lo]),
-                              math.cos(headings[start + hi] - headings[start + lo]))
-            centre[i] = math.degrees(math.atan(L * dpsi / ds))
-        # After a full stop the wheels start at the angle set while stopped
-        # and ease onto the path's own curvature over the first metre or so.
-        if start > 0:
-            standing = result.steering_angles_deg[start]
-            for i in range(start, end):
-                t = abs(s[i - start]) / span_m
-                if t >= 1.0:
-                    break
-                centre[i] = standing * (1.0 - t) + centre[i] * t
-    return [front_wheel_angles(geometry, angle) for angle in centre]
+    angles = list(result.front_wheel_angles_deg)
+    if len(angles) > 1:
+        angles[-1] = angles[-2]
+    return angles
+
+
+def angles_at(angles, u: float) -> tuple[float, float]:
+    """Left and right wheel angles at fractional pose position ``u``."""
+    low = max(0, min(int(u), len(angles) - 1))
+    before, after = angles[low], angles[min(low + 1, len(angles) - 1)]
+    return tuple(a + (b - a) * (u - low) for a, b in zip(before, after))
 
 
 def interpolated_poses(result, u: float):
@@ -262,13 +224,10 @@ class RoutePose:
 def route_pose(result, fraction: float) -> RoutePose:
     u = position_on_route(result, fraction)
     last = len(result.steer_axle_path) - 1
-    low = min(int(u), max(0, last - 1))
-    high = min(low + 1, last)
-    before, after = result.front_wheel_angles_deg[low], result.front_wheel_angles_deg[high]
     lead = result.units[0]
     return RoutePose(
         max(0.0, min(1.0, fraction)) * _travelled(result.steer_axle_path)[-1],
         interpolated_poses(result, u),
-        tuple(a + (b - a) * (u - low) for a, b in zip(before, after)),
+        angles_at(result.front_wheel_angles_deg, u),
         motion_direction(lead.reference_points, lead.headings_rad, min(last, round(u))),
     )

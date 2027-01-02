@@ -97,7 +97,8 @@ from openarchsp.report import (
 )
 from openarchsp.logs import AUTOSAVE_DIR, LOG_DIR, log, setup_logging
 from openarchsp.playback import (
-    PlaybackScale, ScaleMark, interpolated_poses, nearest_on_route, position_on_route, route_pose, smooth_wheel_angles,
+    PlaybackScale, ScaleMark, angles_at, driven_wheel_angles, interpolated_poses, nearest_on_route, position_on_route,
+    route_pose,
 )
 from openarchsp.parking import (
     ANGLED, LAYOUTS, NINETY, PARALLEL, EnvelopeTemplate, ParkingLot, default_aisle_m,
@@ -1945,23 +1946,17 @@ class MainWindow(QMainWindow):
     PLAYBACK_FRAMES = 420       # frames for the moving part of a route, roughly
 
     def _playback_wheels(self) -> list[tuple[float, float]]:
-        """Smooth road-wheel angles for each pose of the active result."""
+        """Road-wheel angles for each pose of the active result."""
         result = self.simulation_result
         cached = self._playback_wheel_cache
         if cached is not None and cached[0] is result:
             return cached[1]
-        geometry = self.vehicle_geometries.get(self.active_path.vehicle_id)
-        wheels = smooth_wheel_angles(result, geometry)
+        wheels = driven_wheel_angles(result)
         self._playback_wheel_cache = (result, wheels)
         return wheels
 
     def _wheels_at(self, u: float) -> tuple[float, float]:
-        wheels = self._playback_wheels()
-        i = max(0, min(int(math.floor(u)), len(wheels) - 1))
-        j = min(i + 1, len(wheels) - 1)
-        t = u - i
-        return (wheels[i][0] + (wheels[j][0] - wheels[i][0]) * t,
-                wheels[i][1] + (wheels[j][1] - wheels[i][1]) * t)
+        return angles_at(self._playback_wheels(), u)
 
     def _playback_timeline(self) -> list[tuple[float, tuple[float, float]]]:
         """Frames of (pose position, wheel angles) for the active result.
@@ -7221,15 +7216,15 @@ class MainWindow(QMainWindow):
 
         pose_count = len(result.steer_axle_path)
         last_pose = pose_count - 1
-        positions: list[tuple[int, str]] = []
+        positions: list[tuple[float, str]] = []
         if self.show_start_position.isChecked():
             positions.append((0, "Start"))
         if self.show_end_position.isChecked():
             positions.append((last_pose, "End"))
         for station_index, fraction in enumerate(path_document.vehicle_stations, start=1):
-            positions.append((round(position_on_route(result, fraction)), f"Position {station_index}"))
-        unique_positions: list[tuple[int, str]] = []
-        seen_pose_indices: set[int] = set()
+            positions.append((position_on_route(result, fraction), f"Position {station_index}"))
+        unique_positions: list[tuple[float, str]] = []
+        seen_pose_indices: set[float] = set()
         for pose_index, label in positions:
             if pose_index not in seen_pose_indices:
                 unique_positions.append((pose_index, label))
@@ -7242,8 +7237,8 @@ class MainWindow(QMainWindow):
             block_name = f"OASP_VEHICLE_P{index}_{position_number}_{path_document.id[:8].upper()}"
             vehicle_block = output.blocks.new(block_name)
             vehicle_block.units = output.units
-            lead_reference = result.units[0].reference_points[pose_index]
-            lead_heading = result.units[0].headings_rad[pose_index]
+            poses = interpolated_poses(result, pose_index)
+            lead_reference, lead_heading = poses[0]
 
             def block_point(point: tuple[float, float]) -> tuple[float, float]:
                 dx = point[0] - lead_reference[0]
@@ -7253,13 +7248,7 @@ class MainWindow(QMainWindow):
                     (-math.sin(lead_heading) * dx + math.cos(lead_heading) * dy) * scale,
                 )
 
-            poses: list[tuple[tuple[float, float], float]] = []
-            for unit_index, (trajectory, unit_geometry) in enumerate(
-                zip(result.units, geometry.units)
-            ):
-                reference = trajectory.reference_points[pose_index]
-                heading = trajectory.headings_rad[pose_index]
-                poses.append((reference, heading))
+            for unit_index, ((reference, heading), unit_geometry) in enumerate(zip(poses, geometry.units)):
                 forward = (math.cos(heading), math.sin(heading))
                 normal = (-math.sin(heading), math.cos(heading))
 
@@ -7283,7 +7272,7 @@ class MainWindow(QMainWindow):
                     dxfattribs={"layer": body_layer},
                 )
                 steer_angles = (
-                    result.front_wheel_angles_deg[pose_index]
+                    angles_at(result.front_wheel_angles_deg, pose_index)
                     if unit_index == 0 and result.front_wheel_angles_deg
                     else (0.0, 0.0)
                 )
@@ -7552,7 +7541,7 @@ class MainWindow(QMainWindow):
             if not result.path_complete and len(halts) != len(stops):
                 labels = ["Start", *(f"Stop {i}" for i in range(1, len(halts) + 1)), "End of travel"]
             at_rest = (result.front_wheel_angles_deg if path.end_steer_deg is not None
-                       else smooth_wheel_angles(result, geometry))
+                       else driven_wheel_angles(result))
             placed = []
             for label, index in zip(labels, [0, *halts, last]):
                 poses = [(unit.reference_points[index], unit.headings_rad[index]) for unit in result.units]

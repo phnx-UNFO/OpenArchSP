@@ -16,6 +16,7 @@ from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
+from openarchsp.swept_path import swept_spans
 
 Point = tuple[float, float]
 
@@ -218,6 +219,12 @@ class SimulationResult:
 
 # Beyond this tracking error on a reverse leg the vehicle has lost the path.
 REVERSE_DIVERGENCE_LIMIT_M = 6.0
+# Spacing of points along rounded corners: under 1 mm off the true curve at a 2 m radius.
+CURVE_SPACING_M = 0.1
+# With dry steering, the wheels ease from the angle they set off with over this distance.
+DRY_STEER_EASE_M = 1.0
+# Vertices closer than this to a straight run are dropped from the swept outline.
+OUTLINE_TOLERANCE_M = 0.0002
 
 
 def _unit(angle: float) -> Point:
@@ -334,7 +341,7 @@ def smooth_steer_axle_path(
         segment_lengths.append(length)
         directions.append((delta[0] / length, delta[1] / length))
 
-    curve_spacing_m = min(spacing_m, max(0.25, corner_radius_m / 20))
+    curve_spacing_m = min(spacing_m, CURVE_SPACING_M)
     corner_data: dict[
         int, tuple[float, Point, Point, float, tuple[tuple[Point, float, float], ...]]
     ] = {}
@@ -524,6 +531,29 @@ def _point_at_distance(
         start.point[0] + (end.point[0] - start.point[0]) * fraction,
         start.point[1] + (end.point[1] - start.point[1]) * fraction,
     )
+
+
+def _heading_at_distance(
+    distance: float, samples: Sequence[RouteSample], distances: Sequence[float]
+) -> float:
+    """Direction of the path at ``distance`` along it, turning evenly between samples."""
+    index = max(0, min(len(samples) - 2, bisect_right(distances, distance) - 1))
+    start, end = samples[index], samples[index + 1]
+    fraction = min(1.0, max(0.0, (distance - start.distance_m) / (end.distance_m - start.distance_m)))
+    return start.heading_rad + _wrap_angle(end.heading_rad - start.heading_rad) * fraction
+
+
+def _path_following_steer(
+    front: Point, heading: float, projected: Point, path_heading: float, recovery_m: float
+) -> float:
+    """Wheel angle that keeps the steer axle on the path.
+
+    The wheels point along the path, turned toward it in proportion to how far
+    the axle stands off it. The angle depends only on where the vehicle is, not
+    on the wheels' present angle, so it cannot swing from side to side.
+    """
+    offset = _dot(_sub(projected, front), _normal(path_heading))
+    return _wrap_angle(path_heading + math.atan(offset / recovery_m) - heading)
 
 
 def _rectangle(reference: Point, heading: float, unit: VehicleUnitGeometry) -> Polygon:
@@ -722,7 +752,7 @@ def simulate_combination(
 
     for _step in range(maximum_steps):
         front = _add(rear_axle, _scale(_unit(heading), geometry.steer_axle_m))
-        _projected, projected_s, path_segment, path_error = _project_onto_path(
+        projected, projected_s, path_segment, path_error = _project_onto_path(
             front, target_samples, path_segment, projection_segments
         )
         progress = max(progress, projected_s)
@@ -769,7 +799,13 @@ def simulate_combination(
             # Turn the wheels toward the target at a rate that grows with speed,
             # as the forward branch does, rather than demanding a jump each step.
             steering_rate = (desired_steering - steering_angle) * 2 * speed / geometry.steer_axle_m
-        if not segment_reverse:
+        elif dry_steering:
+            desired_steering = _path_following_steer(
+                front, heading, projected,
+                _heading_at_distance(projected_s, target_samples, target_distances),
+                max(1.0, geometry.steer_axle_m / 2),
+            )
+        else:
             target_s = min(total_target_length, progress + lookahead)
             aim = _point_at_distance(target_s, target_samples, target_distances)
             chord = _sub(aim, front)
@@ -786,7 +822,10 @@ def simulate_combination(
         if not dry_steering and abs(steering_rate) > maximum_steer_rate:
             steering_rate_saturated = True
         if dry_steering:
-            next_steering = desired_steering
+            # Ease off the angle the vehicle sets off with instead of snapping to the path.
+            eased = min(1.0, (actual_distances[-1] + speed * dt) / DRY_STEER_EASE_M)
+            eased = eased * eased * (3 - 2 * eased)
+            next_steering = steering[0] + (desired_steering - steering[0]) * eased
         else:
             steering_rate = min(max(steering_rate, -maximum_steer_rate), maximum_steer_rate)
             next_steering = steering_angle + steering_rate * dt
@@ -904,7 +943,7 @@ def simulate_combination(
         all_poses.append(list(zip(trailer_references, trailer_headings)))
         articulation_values.append([math.degrees(value) for value in relative_angles])
 
-    polygons: list[Polygon] = []
+    swept: list[Polygon] = []
     trajectories: list[UnitTrajectory] = []
     offtracking: dict[str, float] = {}
     for unit_index, (unit, poses) in enumerate(zip(geometry.units, all_poses)):
@@ -939,41 +978,26 @@ def simulate_combination(
             axle_traces[key] = tuple(axle_points)
             wheel_traces[f"{key} left wheel"] = tuple(left_wheels)
             wheel_traces[f"{key} right wheel"] = tuple(right_wheels)
-        for pose_index, (reference, heading) in enumerate(poses):
-            if pose_index % envelope_pose_stride == 0 or pose_index == len(poses) - 1:
-                polygons.append(_rectangle(reference, heading, unit))
-            front_hitch = unit.front_hitch_m
-            if (pose_index % envelope_pose_stride == 0 or pose_index == len(poses) - 1) and front_hitch > unit.front_extent_m:
-                polygons.append(
-                    _coupling_strip(
-                        reference,
-                        heading,
-                        unit.front_extent_m,
-                        front_hitch,
-                        unit.hitch_width_m,
-                    )
-                )
-            rear_hitch = -unit.rear_hitch_m
-            if (pose_index % envelope_pose_stride == 0 or pose_index == len(poses) - 1) and rear_hitch < -unit.rear_extent_m:
-                polygons.append(
-                    _coupling_strip(
-                        reference,
-                        heading,
-                        rear_hitch,
-                        -unit.rear_extent_m,
-                        unit.hitch_width_m,
-                    )
-                )
-            elif (pose_index % envelope_pose_stride == 0 or pose_index == len(poses) - 1) and rear_hitch > unit.front_extent_m:
-                polygons.append(
-                    _coupling_strip(
-                        reference,
-                        heading,
-                        unit.front_extent_m,
-                        rear_hitch,
-                        unit.hitch_width_m,
-                    )
-                )
+        # The body, plus any coupling that reaches past either end of it.
+        sampled = [pose for pose_index, pose in enumerate(poses)
+                   if pose_index % envelope_pose_stride == 0 or pose_index == len(poses) - 1]
+        outlines = [[_rectangle(reference, heading, unit) for reference, heading in sampled]]
+        strips = []
+        if unit.front_hitch_m > unit.front_extent_m:
+            strips.append((unit.front_extent_m, unit.front_hitch_m))
+        rear_hitch = -unit.rear_hitch_m
+        if rear_hitch < -unit.rear_extent_m:
+            strips.append((rear_hitch, -unit.rear_extent_m))
+        elif rear_hitch > unit.front_extent_m:
+            strips.append((unit.front_extent_m, rear_hitch))
+        for start_m, end_m in strips:
+            outlines.append([
+                _coupling_strip(reference, heading, start_m, end_m, unit.hitch_width_m)
+                for reference, heading in sampled
+            ])
+        for shapes in outlines:
+            # Cover the ground between poses too, so the outline has no steps.
+            swept.extend(swept_spans(shapes))
         trajectories.append(
             UnitTrajectory(
                 unit.name,
@@ -985,7 +1009,7 @@ def simulate_combination(
             )
         )
 
-    envelope = unary_union(polygons)
+    envelope = unary_union(swept).simplify(OUTLINE_TOLERANCE_M)
     if envelope.is_empty or not envelope.is_valid:
         raise ValueError("Could not create a valid vehicle envelope for this path.")
     max_articulation = max(

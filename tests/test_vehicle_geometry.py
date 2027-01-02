@@ -54,8 +54,33 @@ class StandardVehicleGeometryTests(unittest.TestCase):
                             y + body.front_extent_m*s - body.width_m*c/2))
         for a, b in zip(corners, corners[1:]):
             midpoint = Point((a[0] + b[0])/2, (a[1] + b[1])/2)
-            self.assertLess(result.envelope.distance(midpoint), 1e-8)
+            self.assertLess(result.envelope.distance(midpoint), 1e-3)
         self.assertFalse(result.envelope.covers(Point(20, 20)))
+
+    def test_dry_steering_turns_the_wheels_smoothly(self):
+        geometry = self.profiles["passenger-vehicle-5-2"]
+        for route in ([(0, 0), (25, 0), (25, 25)], [(0, 0), (14, 0), (20, 9), (38, 9), (44, 0)]):
+            for reverse in (False, True):
+                with self.subTest(route=route, reverse=reverse):
+                    result = simulate_combination(route, geometry, corner_radius_m=8,
+                                                  dry_steering=True, reverse=reverse)
+                    self.assertTrue(result.path_complete)
+                    angles = result.steering_angles_deg
+                    steps = [b - a for a, b in zip(angles, angles[1:])]
+                    self.assertLess(max(map(abs, steps)), 1.0)
+                    reversals = sum(a * b < 0 and min(abs(a), abs(b)) > 0.05 for a, b in zip(steps, steps[1:]))
+                    self.assertLessEqual(reversals, 1)
+                    if not reverse:
+                        self.assertLess(result.maximum_path_error_m, 0.05)
+
+    def test_swept_area_hardly_depends_on_the_step(self):
+        geometry = self.profiles["passenger-vehicle-5-2"]
+        areas = [
+            simulate_combination([(0, 0), (25, 0), (25, 25)], geometry, corner_radius_m=8,
+                                 spacing_m=spacing, integration_step_s=step, dry_steering=True).envelope.area
+            for spacing, step in ((0.5, 0.15), (0.25, 0.05), (0.25, 0.01))
+        ]
+        self.assertLess(max(areas) - min(areas), 0.005 * areas[-1])
 
     def test_b_triple_tracks_left_and_right_15m_turns(self):
         geometry = self.profiles["b-triple-35-4"]

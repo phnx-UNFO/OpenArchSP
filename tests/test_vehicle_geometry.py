@@ -2,7 +2,7 @@ import math
 import unittest
 
 from openarchsp.standard_profiles import standard_vehicle_geometries
-from openarchsp.vehicle_kinematics import CombinationGeometry, simulate_combination
+from openarchsp.vehicle_kinematics import CombinationGeometry, simulate_combination, simulate_route
 
 
 class StandardVehicleGeometryTests(unittest.TestCase):
@@ -72,6 +72,18 @@ class StandardVehicleGeometryTests(unittest.TestCase):
                     self.assertLessEqual(reversals, 1)
                     if not reverse:
                         self.assertLess(result.maximum_path_error_m, 0.05)
+
+    def test_vehicle_stops_on_its_waypoints(self):
+        geometry = self.profiles["passenger-vehicle-5-2"]
+        route = [(0, 0), (20, 0), (20, 16), (6, 16)]
+        for dry in (False, True):
+            for reverse in (False, True):
+                with self.subTest(dry=dry, reverse=reverse):
+                    result = simulate_route(route, geometry, corner_radius_m=8, dry_steering=dry, reverse=reverse,
+                                            stop_indices=[2] if not reverse else [])
+                    self.assertTrue(result.path_complete)
+                    self.assertLess(math.dist(result.steer_axle_path[-1], route[-1]), 0.3 if reverse else 0.05)
+                    self.assertFalse(dry and result.steering_rate_saturated)
 
     def test_swept_area_hardly_depends_on_the_step(self):
         geometry = self.profiles["passenger-vehicle-5-2"]

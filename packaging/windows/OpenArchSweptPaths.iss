@@ -1,6 +1,6 @@
 #define AppName "OpenArch Swept Paths"
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.3.1"
 #endif
 
 [Setup]

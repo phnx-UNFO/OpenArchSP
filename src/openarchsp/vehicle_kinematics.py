@@ -221,6 +221,8 @@ class SimulationResult:
 REVERSE_DIVERGENCE_LIMIT_M = 6.0
 # Spacing of points along rounded corners: under 1 mm off the true curve at a 2 m radius.
 CURVE_SPACING_M = 0.1
+# The vehicle has arrived when it is this close to the end of a leg.
+STOP_TOLERANCE_M = 0.001
 # With dry steering, the wheels ease from the angle they set off with over this distance.
 DRY_STEER_EASE_M = 1.0
 # Vertices closer than this to a straight run are dropped from the swept outline.
@@ -739,6 +741,7 @@ def simulate_combination(
     steering: list[float] = [steering_angle]
     steer_points: list[Point] = [target_samples[0].point]
     actual_distances: list[float] = [0.0]
+    step_times: list[float] = []
     progress = 0.0
     path_segment = 0
     maximum_path_error = 0.0
@@ -767,7 +770,7 @@ def simulate_combination(
             rear_progress = max(rear_progress, rear_s)
             end_point = target_samples[-1].point
             past_end = _dot(_sub(rear_axle, end_point), _unit(end_heading))
-            if past_end > 0:
+            if past_end > 0 and rear_progress >= total_target_length - STOP_TOLERANCE_M:
                 # Past the end the rear axle runs straight on while the front arrives.
                 path_error = abs(_dot(_sub(rear_axle, end_point), _normal(end_heading)))
         maximum_path_error = max(maximum_path_error, path_error)
@@ -776,9 +779,13 @@ def simulate_combination(
             # far off it will not recover, so stop rather than wander in circles.
             break
         distance_to_end = math.dist(front, target_samples[-1].point)
-        if progress >= total_target_length - spacing_m and distance_to_end <= max(0.5, 2 * spacing_m):
+        remaining = total_target_length - progress
+        if remaining <= STOP_TOLERANCE_M and distance_to_end <= max(0.5, 2 * spacing_m):
             path_complete = True
             break
+        # Shorten the last step to stop on the waypoint. The steer axle covers
+        # more ground than the rear one while the wheels are turned.
+        step_s = max(1e-4, min(dt, remaining * math.cos(steering_angle) / speed)) if remaining > 0 else dt
 
         if segment_reverse:
             # Reversing, the rear axle leads: steer it along the path the way a
@@ -823,27 +830,31 @@ def simulate_combination(
             steering_rate_saturated = True
         if dry_steering:
             # Ease off the angle the vehicle sets off with instead of snapping to the path.
-            eased = min(1.0, (actual_distances[-1] + speed * dt) / DRY_STEER_EASE_M)
+            eased = min(1.0, (actual_distances[-1] + speed * step_s) / DRY_STEER_EASE_M)
             eased = eased * eased * (3 - 2 * eased)
             next_steering = steering[0] + (desired_steering - steering[0]) * eased
         else:
             steering_rate = min(max(steering_rate, -maximum_steer_rate), maximum_steer_rate)
-            next_steering = steering_angle + steering_rate * dt
+            next_steering = steering_angle + steering_rate * step_s
         next_steering = min(maximum_steer, max(-maximum_steer, next_steering))
 
         mid_steering = (steering_angle + next_steering) / 2
         yaw_rate = direction_sign * speed / geometry.steer_axle_m * math.tan(mid_steering)
-        mid_heading = heading + yaw_rate * dt / 2
+        mid_heading = heading + yaw_rate * step_s / 2
         next_rear_axle = _add(
-            rear_axle, _scale(_unit(mid_heading), direction_sign * speed * dt)
+            rear_axle, _scale(_unit(mid_heading), direction_sign * speed * step_s)
         )
-        next_heading = heading + yaw_rate * dt
+        next_heading = heading + yaw_rate * step_s
         next_front = _add(next_rear_axle, _scale(_unit(next_heading), geometry.steer_axle_m))
+        step_times.append(step_s)
         actual_distances.append(actual_distances[-1] + math.dist(steer_points[-1], next_front))
         steer_points.append(next_front)
         lead_poses.append((next_rear_axle, next_heading))
         steering.append(next_steering)
         rear_axle, heading, steering_angle = next_rear_axle, next_heading, next_steering
+
+    if len(lead_poses) < 2:
+        raise ValueError("The vehicle cannot set off along this path. Check its start position and first leg.")
 
     # Steering changes made while stopped at the end are not travel and are
     # left out of the steering-rate check.
@@ -882,11 +893,8 @@ def simulate_combination(
 
     max_steer_rate = 0.0 if dry_steering else max(
         (
-            abs(travel_steering[index + 1] - travel_steering[index])
-            / dt
-            * 180
-            / math.pi
-            for index in range(len(travel_steering) - 1)
+            math.degrees(abs(after - before) / step_s)
+            for before, after, step_s in zip(travel_steering, travel_steering[1:], step_times)
         ),
         default=0.0,
     )

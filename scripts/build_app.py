@@ -1,4 +1,7 @@
-"""Build the frozen desktop app, including the native DWG converter."""
+"""Build the frozen desktop app, including the native DWG converter.
+
+Usage: build_app.py [entry script] [extra PyInstaller arguments]
+"""
 
 from __future__ import annotations
 
@@ -104,7 +107,8 @@ arguments = [
     f"{ROOT / 'THIRD_PARTY_NOTICES.md'}{separator}.",
     "--add-data",
     f"{ROOT / 'LICENSES' / 'MPL-2.0.txt'}{separator}LICENSES",
-    str(ROOT / "src" / "openarchsp" / "app.py"),
+    *sys.argv[2:],
+    sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "src" / "openarchsp" / "app.py"),
 ]
 native_icon = platform_icon()
 if native_icon:

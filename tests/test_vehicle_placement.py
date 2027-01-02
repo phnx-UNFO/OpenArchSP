@@ -151,10 +151,98 @@ class PlacementEditorTests(unittest.TestCase):
             key=lambda item: item.index,
         )
 
+    def _add_section(self):
+        source = self.folder / "ramp.dxf"
+        drawing = ezdxf.new()
+        drawing.units = 4
+        model = drawing.modelspace()
+        model.add_lwpolyline([(0, 0), (8000, 0), (20000, -2400), (30000, -2400)])
+        beam = drawing.blocks.new("BEAM")
+        beam.add_line((0, 0), (14000, 0))
+        model.add_blockref("BEAM", (16000, 100))
+        drawing.saveas(source)
+        self.window.open_section(str(source))
+        page = self.window.section_page
+        for x, y, role in ((4000, 0, "ground"), (22000, 100, "overhead")):
+            self.window.section_role_actions[role].trigger()
+            page._pick(x, -y)
+        return page
+
+    def test_section_is_only_available_once_added(self):
+        window = self.window
+        window.ribbon.setCurrentWidget(window.ribbon_tabs["Vertical"])
+        self.assertIs(window.pages.currentWidget(), window.view)
+        self.assertFalse(window.section_tool_actions["line"].isEnabled())
+        page = self._add_section()
+        self.assertIs(window.pages.currentWidget(), page)
+        self.assertTrue(window.section_tool_actions["line"].isEnabled())
+        self.assertEqual(window.section.units, 1000)
+        self.assertEqual(len(window.section.lines), 2)
+        self.assertIsNotNone(page.result)
+        self.assertIsNotNone(page.result.overhead)
+        # Any other tab goes back to the plan.
+        window.ribbon.setCurrentWidget(window.ribbon_tabs["Path"])
+        self.assertIs(window.pages.currentWidget(), window.view)
+        self.assertTrue(window.vehicle_dock.toggleViewAction().isEnabled())
+
+    def test_section_lines_are_drawn_stretched_and_undone(self):
+        window, page = self.window, self._add_section()
+        window.section_role_actions["boundary"].trigger()
+        window.snap_action.setChecked(False)
+        window.ortho_action.setChecked(False)
+        window.section_tool_actions["line"].setChecked(True)
+        page._clicked(5000, 3000)
+        page._moved(5000, 2500)
+        page._clicked(5000, 2500)
+        page._finished()
+        page._finished()
+        self.assertEqual(page.tool, "")
+        self.assertFalse(window.section_tool_actions["line"].isChecked())
+        role, line = window.section.lines[-1]
+        self.assertEqual((role, line.points), ("boundary", ((5000, 3000), (5000, 2500))))
+        self.assertEqual(page.result.boundary_hits, ())
+        page._line_items[-1].setSelected(True)
+        self.assertEqual(len(page._grips), 2)
+        page._dimension_entered("length", 1.5)
+        self.assertEqual(window.section.lines[-1][1].points[1], (5000, 1500))
+        self.assertEqual(len(page.result.boundary_hits), 1)
+        window.undo_stack.undo()
+        self.assertEqual(page.section.lines[-1][1].points[1], (5000, 2500))
+        page._line_items[-1].setSelected(True)
+        window._delete_pressed()
+        self.assertEqual(len(window.section.lines), 2)
+        window.undo_stack.undo()
+        self.assertEqual(len(window.section.lines), 3)
+
+    def test_section_is_saved_with_the_project_and_exported(self):
+        window, page = self.window, self._add_section()
+        page.facing_combo.setCurrentIndex(1)
+        page.facing_combo.activated.emit(1)
+        target = self.folder / "with-section.oasp"
+        self.assertTrue(window._write_project(target))
+        saved = window.section
+        window.load_drawing(str(target))
+        self.assertIs(window.pages.currentWidget(), window.view)
+        self.assertEqual((window.section.lines, window.section.facing), (saved.lines, -1))
+        window.ribbon.setCurrentWidget(window.ribbon_tabs["Vertical"])
+        self.assertIs(window.pages.currentWidget(), page)
+        self.assertEqual(window._edit_state(), window._saved_state)
+        out = self.folder / "vertical.dxf"
+        page.export_dxf(str(out), 4, window._section_header)
+        drawing = ezdxf.readfile(out)
+        self.assertEqual(drawing.units, 4)
+        layers = {entity.dxf.layer for entity in drawing.modelspace()}
+        self.assertIn("OASP-Section-Swept", layers)
+        self.assertGreater(page.picture().width(), 1000)
+        window.remove_section()
+        self.assertIs(window.pages.currentWidget(), window.view)
+        window.undo_stack.undo()
+        self.assertEqual(window.section.lines, saved.lines)
+
     def test_ribbon_tabs_hold_the_tools(self):
         w = self.window
         names = [w.ribbon.tabText(i) for i in range(w.ribbon.count())]
-        self.assertEqual(names, ["Settings", "Path", "Site", "Visualisation", "Export"])
+        self.assertEqual(names, ["Settings", "Path", "Site", "Vertical", "Visualisation", "Export"])
         self.assertEqual(w.editor_toolbars, [w.editor_toolbars[0]])
         tabs = {name: w.ribbon_actions(name) for name in w.ribbon_tabs}
         for action in (w.location_action, w.vehicle_library_action, w.edit_geometry_action):

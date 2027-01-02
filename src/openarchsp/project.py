@@ -12,6 +12,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openarchsp.parking import EnvelopeTemplate, ParkingLot
+from openarchsp.section import Section
 from openarchsp.sketch import SketchElement
 from openarchsp.vehicle_kinematics import (
     CombinationGeometry, SimulationResult, lead_in_route, simulate_route
@@ -19,6 +20,9 @@ from openarchsp.vehicle_kinematics import (
 from openarchsp.vehicles import VehicleDefinition
 from openarchsp.swept_path import swept_footprint
 from shapely.affinity import scale as scale_geometry
+
+
+SECTION_FILE = "section.dxf"
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,8 @@ class Project:
     boundary_handles: list[str] = field(default_factory=list)
     hidden_handles: list[str] = field(default_factory=list)
     sketch: list = field(default_factory=list)
+    # Its drawing is kept beside the background as section.file.
+    section: Section | None = None
 
 
 def save_project(target: Path, background: Path, project: Project) -> None:
@@ -188,13 +194,17 @@ def save_project(target: Path, background: Path, project: Project) -> None:
         manifest["sketch"] = [element.to_dict() for element in project.sketch]
     if project.envelope_templates:
         manifest["envelope_templates"] = [t.to_dict() for t in project.envelope_templates]
-    # Replace only after both members have been written successfully.
+    if project.section:
+        manifest["section"] = project.section.to_dict()
+    # Replace only after all members have been written successfully.
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
         temporary = Path(temp.name)
     try:
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as archive:
             archive.writestr("project.json", json.dumps(manifest, allow_nan=False))
             archive.write(background, "background.dxf")
+            if project.section:
+                archive.write(background.with_name(project.section.file), SECTION_FILE)
         os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
@@ -273,6 +283,14 @@ def load_project(source: Path, background: Path) -> Project:
             raise ValueError("Invalid project display options.")
         with archive.open("background.dxf") as member, background.open("wb") as dest:
             shutil.copyfileobj(member, dest)
+        section = None
+        if data.get("section") is not None:
+            try:
+                section = Section.from_dict(data["section"], SECTION_FILE)
+            except (KeyError, TypeError) as error:
+                raise ValueError("Invalid section.") from error
+            with archive.open(SECTION_FILE) as member, background.with_name(SECTION_FILE).open("wb") as dest:
+                shutil.copyfileobj(member, dest)
     clearance_layers = data.get("clearance_layers", [])
     if not isinstance(clearance_layers, list) or not all(isinstance(x, str) for x in clearance_layers):
         raise ValueError("Invalid clearance layer selection.")
@@ -311,4 +329,4 @@ def load_project(source: Path, background: Path) -> Project:
         handles[key] = value
     return Project(paths, data["active_id"], units, vehicles, geometries, display, clearance_layers,
                    snapshot_frame, parking_lots, envelope_templates, site,
-                   handles["boundary_handles"], handles["hidden_handles"], sketch)
+                   handles["boundary_handles"], handles["hidden_handles"], sketch, section)

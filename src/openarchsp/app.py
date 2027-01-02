@@ -108,8 +108,10 @@ from openarchsp.start_screen import StartScreen
 from openarchsp.analysis import check_envelope_clearance, modelspace_layers
 from openarchsp.history import EditCommand, EditorState, PathState, undoable
 from openarchsp.dimension import DimensionBox
-from openarchsp.drawing import background_pen, batch_paths, make_scene, new_scene, prepare_background, read_dxf
+from openarchsp.drawing import background_pen, batch_paths, make_scene, new_scene, prepare_background, prepare_section, read_dxf
 from openarchsp.underlay import UnderlayIndex
+from openarchsp.section import BOUNDARY, GROUND, OVERHEAD, ROLES, Section
+from openarchsp.section_page import TOOLS as SECTION_TOOLS, SectionPage
 from openarchsp.sketch import CLICKS as SKETCH_CLICKS, PROMPTS as SKETCH_PROMPTS, TOOLS as SKETCH_TOOLS, SketchElement
 from openarchsp import sketch as sketching
 from openarchsp.project_setup import USER_LIBRARY_SOURCE, LocationDialog, VehicleLibraryDialog, format_lot_plan, format_site_address
@@ -746,15 +748,18 @@ class _LoadSignals(QObject):
 
 
 class _LoadWorker(QRunnable):
-    def __init__(self, source: Path, directory: Path):
+    """Runs ``prepare(source, target, progress)`` off the GUI thread."""
+
+    def __init__(self, prepare: Callable, source: Path, target: Path):
         super().__init__()
+        self.prepare = prepare
         self.source = source
-        self.directory = directory
+        self.target = target
         self.signals = _LoadSignals()
 
     def run(self):
         try:
-            payload = prepare_background(self.source, self.directory, self.signals.progress.emit)
+            payload = self.prepare(self.source, self.target, self.signals.progress.emit)
             self.signals.finished.emit(payload, "")
         except Exception as error:
             self.signals.finished.emit(None, str(error))
@@ -1333,6 +1338,10 @@ class MainWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.addWidget(self.start_screen)
         self.pages.addWidget(self.view)
+        # The Vertical tab's drawing, and which section file it is showing.
+        self.section: Section | None = None
+        self._section_shown = ""
+        self._section_header: object = {}
         self.setCentralWidget(self.pages)
         self.start_screen.openRequested.connect(self.open_dxf)
         self.start_screen.returnRequested.connect(self._show_editor)
@@ -1424,22 +1433,32 @@ class MainWindow(QMainWindow):
         self._show_start_screen()
         QTimer.singleShot(1800, self._automatic_update_check)
 
-    def _show_start_screen(self):
-        if self.pages.currentWidget() == self.view:
-            self._editor_dock_state = tuple(
-                not dock.isHidden() for dock in (self.vehicle_dock, self.display_dock, self.steering_dock)
-            )
-            self.cancel_vehicle_placement()
-            if self.view.drawing_mode or self.view.position_mode:
-                self.finish_route()
-            self.finish_site_mode()
-        self.start_screen.set_recent(self._recent_files())
-        self.pages.setCurrentWidget(self.start_screen)
+    def _leave_plan(self) -> None:
+        """Finish what is under way on the plan and put its panels away."""
+        if self.pages.currentWidget() is not self.view:
+            return
+        self._editor_dock_state = tuple(
+            not dock.isHidden() for dock in (self.vehicle_dock, self.display_dock, self.steering_dock)
+        )
+        self.cancel_vehicle_placement()
+        if self.view.drawing_mode or self.view.position_mode:
+            self.finish_route()
+        self.finish_site_mode()
+        self._hide_docks()
+
+    def _hide_docks(self) -> None:
         self.pin_steering_action.setEnabled(False)
-        self.start_screen.return_button.setVisible(self.document is not None)
         for dock in (self.vehicle_dock, self.display_dock, self.steering_dock):
             dock.hide()
             dock.toggleViewAction().setEnabled(False)
+
+    def _show_start_screen(self):
+        self._leave_plan()
+        self.section_page.stop_tool()
+        self.start_screen.set_recent(self._recent_files())
+        self.pages.setCurrentWidget(self.start_screen)
+        self._hide_docks()
+        self.start_screen.return_button.setVisible(self.document is not None)
         for toolbar in self.editor_toolbars:
             toolbar.hide()
         self.edit_menu.setEnabled(False)
@@ -1449,6 +1468,13 @@ class MainWindow(QMainWindow):
     def _show_editor(self):
         if self.document is None:
             return
+        for toolbar in self.editor_toolbars:
+            toolbar.show()
+        self.edit_menu.setEnabled(True)
+        self.status.show()
+        if self.section is not None and self.ribbon.currentWidget() is self.ribbon_tabs["Vertical"]:
+            self._show_section_page()
+            return
         self.pages.setCurrentWidget(self.view)
         for dock, visible in zip((self.vehicle_dock, self.display_dock, self.steering_dock),
                                  self._editor_dock_state):
@@ -1457,11 +1483,134 @@ class MainWindow(QMainWindow):
         self.pin_steering_action.setEnabled(True)
         if self.steering_dock.isVisible():
             QTimer.singleShot(0, self._show_steering_dock)
-        for toolbar in self.editor_toolbars:
-            toolbar.show()
-        self.edit_menu.setEnabled(True)
-        self.status.show()
         self.view.setFocus()
+
+    # Vertical tab: the section drawing ----------------------------------------------
+
+    def _ribbon_tab_changed(self, _index: int) -> None:
+        """The Vertical tab shows the section; every other tab shows the plan."""
+        if self.document is None or self.pages.currentWidget() is self.start_screen:
+            return
+        vertical = self.ribbon.currentWidget() is self.ribbon_tabs["Vertical"]
+        if vertical and self.section is not None:
+            self._show_section_page()
+        elif self.pages.currentWidget() is self.section_page:
+            self.section_page.stop_tool()
+            self._show_editor()
+        elif vertical:
+            self.status.showMessage("Add a section drawing to check ramps and headroom", 6000)
+
+    def _section_path(self, section: Section) -> Path:
+        return self._background_file.with_name(section.file)
+
+    def _show_section_page(self) -> None:
+        if self._section_shown != self.section.file:
+            target = self._section_path(self.section)
+            payload, error = self._run_loading(prepare_section, target, target)
+            if payload is None:
+                QMessageBox.critical(self, "Could not open the section", error)
+                self.ribbon.setCurrentWidget(self.ribbon_tabs["Path"])
+                return
+            self._load_section(payload)
+        self._leave_plan()
+        self.pages.setCurrentWidget(self.section_page)
+        self.section_page.view.setFocus()
+
+    def _load_section(self, payload) -> None:
+        self._section_header, shapes, entities = payload
+        self._section_shown = self.section.file
+        self.section_page.load(self.section, shapes, entities)
+        # The view has its size only once the page is on screen.
+        QTimer.singleShot(0, self.section_page.view.zoom_to_extents)
+
+    def _set_section(self, section: Section | None) -> None:
+        """Take over a section from a project or the undo history."""
+        self.section = section
+        for action in (*self.section_role_actions.values(), *self.section_tool_actions.values(),
+                       self.remove_section_action, self.copy_section_action, self.export_section_action):
+            action.setEnabled(section is not None)
+        self.add_section_action.setText("Replace section" if section else "Add section")
+        if section is None or self._section_shown == section.file:
+            self.section_page.show_section(section)
+        showing = self.pages.currentWidget() is self.section_page
+        if showing and section is None:
+            self._show_editor()
+        elif self.ribbon.currentWidget() is self.ribbon_tabs["Vertical"] and section is not None and (
+                not showing or self._section_shown != section.file) and \
+                self.pages.currentWidget() is not self.start_screen:
+            self._show_section_page()
+
+    def add_section(self, *_args) -> None:
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Add section drawing", str(self.drawing_path.parent if self.drawing_path else ""),
+            "Drawings (*.dwg *.dxf);;All files (*)")
+        if filename:
+            self.open_section(filename)
+
+    def open_section(self, filename: str) -> None:
+        """Add a section drawing to the project, or replace the present one."""
+        source = Path(filename)
+        target = self._background_file.with_name(f"section-{uuid.uuid4().hex[:8]}.dxf")
+        payload, error = self._run_loading(prepare_section, source, target)
+        if payload is None:
+            QMessageBox.critical(self, "Could not open the section", error)
+            return
+        units = self._units_per_metre(int(payload[0].get("$INSUNITS", 0) or 0))
+        keep = {} if self.section is None else dict(profile=self.section.profile, facing=self.section.facing)
+        self.section = Section(source.name, target.name, units, **keep)
+        self._load_section(payload)
+        self._set_section(self.section)
+        self.ribbon.setCurrentWidget(self.ribbon_tabs["Vertical"])
+        self._show_section_page()
+        self._record_edit("Add section drawing")
+        self.status.showMessage(f"{source.name} · pick or draw the ground the vehicle drives on")
+        self.section_tool_actions["pick"].setChecked(True)
+
+    def remove_section(self, *_args) -> None:
+        self._set_section(None)
+        self._record_edit("Remove section drawing")
+        self.status.showMessage("Section removed · Undo brings it back", 5000)
+
+    def _section_edited(self, section: Section, label: str) -> None:
+        self.section = section
+        self._record_edit(label)
+
+    def _section_tool_toggled(self, tool: str, on: bool) -> None:
+        if on:
+            self.section_page.start_tool(tool)
+        elif self.section_page.tool == tool:
+            self.section_page.stop_tool()
+
+    def _section_tool_changed(self, tool: str) -> None:
+        for key, action in self.section_tool_actions.items():
+            action.setChecked(key == tool)
+        if not tool:
+            self.status.clearMessage()
+
+    def copy_section(self, *_args) -> None:
+        image = self.section_page.picture()
+        self._copy_image(image)
+        self.status.showMessage(f"Section copied as PNG · {image.width()} × {image.height()} px", 6000)
+
+    def export_section(self, *_args) -> None:
+        folder = self.project_path or self.drawing_path
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Export section as DXF", str(folder.with_name(f"{folder.stem}-vertical.dxf")), "DXF drawings (*.dxf)")
+        if not filename:
+            return
+        code = int(self._section_header.get("$INSUNITS", 0) or 0)
+        if not code or not math.isclose(self._units_per_metre(code), self.section.units, rel_tol=1e-4):
+            code = self._unit_code(self.section.units)
+        try:
+            self.section_page.export_dxf(filename, code, self._section_header)
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Could not export the section", str(error))
+            return
+        self.status.showMessage(f"Section exported to {filename}", 6000)
+
+    def zoom_to_extents(self, *_args) -> None:
+        view = self.section_page.view if self.pages.currentWidget() is self.section_page else self.view
+        view.zoom_to_extents()
 
     @property
     def active_path(self) -> SweptPathDocument:
@@ -2395,7 +2544,7 @@ class MainWindow(QMainWindow):
         fit_action = QAction("Zoom to &Extents", self)
         fit_action.setIcon(action_icon("zoom-extents"))
         fit_action.setShortcut("Z")
-        fit_action.triggered.connect(self.view.zoom_to_extents)
+        fit_action.triggered.connect(self.zoom_to_extents)
         view_menu.addAction(fit_action)
         view_menu.addSeparator()
         view_menu.addAction(self.vehicle_dock.toggleViewAction())
@@ -2610,6 +2759,9 @@ class MainWindow(QMainWindow):
             shown.append(group)
             self.ribbon_groups[name].append((title, tools))
             return tools
+
+        # Also used by builds that add tabs of their own (see ``main``).
+        self.add_ribbon_tab, self.add_ribbon_group = ribbon_tab, ribbon_group
 
         def panel_action(dock: QDockWidget, icon: str, text: str) -> QAction:
             action = dock.toggleViewAction()
@@ -2832,6 +2984,60 @@ class MainWindow(QMainWindow):
         self.lot_envelopes_action.toggled.connect(self._lot_envelopes_toggled)
         group.addAction(self.lot_envelopes_action)
 
+        # Vertical: a section drawing with its own view, shown while this tab is open.
+        vertical = ribbon_tab("Vertical")
+        self.section_page = SectionPage(DrawingView(), self.snap_action, self.ortho_action)
+        self.section_page.edited.connect(self._section_edited)
+        self.section_page.message.connect(lambda text, ms: self.status.showMessage(text, ms))
+        self.section_page.toolChanged.connect(self._section_tool_changed)
+        self.pages.addWidget(self.section_page)
+        group = ribbon_group(vertical, "Section")
+        self.add_section_action = QAction(action_icon("section"), "Add section", self)
+        self.add_section_action.setToolTip("Open a section drawing (DWG or DXF) to check ramps and headroom along it")
+        self.add_section_action.triggered.connect(self.add_section)
+        self.remove_section_action = QAction(action_icon("remove"), "Remove", self)
+        self.remove_section_action.triggered.connect(self.remove_section)
+        group.addAction(self.add_section_action)
+        group.addAction(self.remove_section_action)
+        group = ribbon_group(vertical, "Mark as")
+        roles = QActionGroup(self)
+        self.section_role_actions: dict[str, QAction] = {}
+        for role, icon, tip in (
+            (GROUND, "ground", "Lines the vehicle drives on"),
+            (OVERHEAD, "overhead", "Lines the vehicle must pass under: slabs, beams, doors and services"),
+            (BOUNDARY, "boundary", "Lines the vehicle must not touch anywhere"),
+        ):
+            action = QAction(action_icon(icon), ROLES[role], self)
+            action.setCheckable(True)
+            action.setToolTip(f"{tip}. Applies to the next lines and to the selected ones.")
+            action.triggered.connect(lambda _checked=False, r=role: self.section_page.set_role(r))
+            roles.addAction(action)
+            group.addAction(action)
+            self.section_role_actions[role] = action
+        self.section_role_actions[GROUND].setChecked(True)
+        self.section_tool_actions: dict[str, QAction] = {}
+        for key in SECTION_TOOLS:
+            action = QAction(action_icon(icons[key]), SKETCH_TOOLS[key], self)
+            action.setCheckable(True)
+            action.setToolTip(f"{SKETCH_TOOLS[key]} · {SKETCH_PROMPTS[key][0]}")
+            action.toggled.connect(lambda on, k=key: self._section_tool_toggled(k, on))
+            self.section_tool_actions[key] = action
+        ribbon_grid(vertical, "Draw", list(self.section_tool_actions.values()), rows=2, labels=False)
+        ribbon_grid(vertical, "Aids", [self.snap_action, self.ortho_action])
+        group = ribbon_group(vertical, "Export")
+        self.copy_section_action = QAction(action_icon("copy-image"), "Copy image", self)
+        self.copy_section_action.setToolTip("Copy the section as it is framed to the clipboard as a PNG image")
+        self.copy_section_action.triggered.connect(self.copy_section)
+        self.export_section_action = QAction(action_icon("export"), "Section DXF", self)
+        self.export_section_action.setToolTip(
+            "Save the vehicle, its swept area and the marked lines at the section's own position and scale")
+        self.export_section_action.triggered.connect(self.export_section)
+        group.addAction(self.copy_section_action)
+        group.addAction(self.export_section_action)
+        self.add_section_action.setEnabled(False)
+        self._set_section(None)
+        self.ribbon.currentChanged.connect(self._ribbon_tab_changed)
+
         # Visualisation: the view, what is drawn, playback and clearance.
         visualisation = ribbon_tab("Visualisation")
         group = ribbon_group(visualisation, "View")
@@ -2954,25 +3160,31 @@ class MainWindow(QMainWindow):
         if filename:
             self.load_drawing(filename)
 
-    def load_drawing(self, filename: str) -> None:
-        log.info("Open %s", filename)
-        path = Path(filename)
-        if not self._confirm_replace():
-            return
-        new_tempdir = tempfile.TemporaryDirectory(prefix="openarchsp-")
-        dialog = LoadingDialog(self, path)
-        worker = _LoadWorker(path, Path(new_tempdir.name))
+    def _run_loading(self, prepare: Callable, source: Path, target: Path) -> tuple[object, str]:
+        """Read a drawing behind a progress dialog: (what ``prepare`` returned or None, error)."""
+        dialog = LoadingDialog(self, source)
+        worker = _LoadWorker(prepare, source, target)
         worker.signals.progress.connect(dialog.update_stage)
         worker.signals.finished.connect(dialog.finish)
         QThreadPool.globalInstance().start(worker)
         dialog.exec()
         payload, error = dialog.payload, dialog.error
         dialog.deleteLater()
+        return payload, error
+
+    def load_drawing(self, filename: str) -> None:
+        log.info("Open %s", filename)
+        path = Path(filename)
+        if not self._confirm_replace():
+            return
+        new_tempdir = tempfile.TemporaryDirectory(prefix="openarchsp-")
+        payload, error = self._run_loading(prepare_background, path, Path(new_tempdir.name))
         if payload is None:
             new_tempdir.cleanup()
             QMessageBox.critical(self, "Could not open file", error)
             return
         document, project, shapes, count, warnings, entities = payload
+        self.ribbon.setCurrentWidget(self.ribbon_tabs["Path"])
         scene, drawing_bounds = make_scene(shapes, self.view)
         self.background_entities = entities
         self.background_items = list(scene.items())
@@ -3029,6 +3241,9 @@ class MainWindow(QMainWindow):
         self.cancel_pick_tool()
         self.cancel_sketch_tool()
         self.sketch_elements = list(project.sketch) if project else []
+        self._section_shown = ""
+        self._set_section(project.section if project else None)
+        self.add_section_action.setEnabled(True)
         self.site = dict(project.site) if project and project.site else None
         self._report_options, self._report_defaults, self._report_findings = None, ("", ""), []
         self.boundary_handles = set(project.boundary_handles) if project else set()
@@ -3163,6 +3378,7 @@ class MainWindow(QMainWindow):
             frozenset(self.boundary_handles),
             frozenset(self.hidden_handles),
             tuple(self.sketch_elements),
+            self.section,
         )
 
     def _record_edit(self, label):
@@ -3248,6 +3464,7 @@ class MainWindow(QMainWindow):
         self._render_underlay_marks()
         self.sketch_elements = list(state.sketch)
         self._render_sketch()
+        self.section = state.section
         self._properties_shown = None
         self._update_properties()
         self._render_parking()
@@ -3256,6 +3473,7 @@ class MainWindow(QMainWindow):
             self.set_drawing_mode(True)
         self._history_current = self._capture_history()
         self._history_restoring = False
+        self._set_section(state.section)
 
     def ribbon_actions(self, tab: str) -> list[QAction]:
         """Every action of a ribbon tab, group by group, left to right."""
@@ -3272,6 +3490,7 @@ class MainWindow(QMainWindow):
         theme.restyle_widgets(QApplication.allWidgets())
         self.view.setBackgroundBrush(theme.tone("#1b1d20"))
         theme.recolor_scene(self.view.scene, everything=True)
+        self.section_page.retheme()
         for widget in QApplication.allWidgets():
             widget.update()
         self.view.viewport().update()
@@ -4474,6 +4693,9 @@ class MainWindow(QMainWindow):
             self._record_edit(label)
 
     def _delete_pressed(self) -> None:
+        if self.pages.currentWidget() is self.section_page:
+            self.section_page.delete_selection()
+            return
         if not self.view.busy() or self.view.drawing_mode or self.view.position_mode:
             self.delete_selection()
 
@@ -5091,6 +5313,11 @@ class MainWindow(QMainWindow):
         if image is None:
             self.status.showMessage("Frame an area to copy first", 4000)
             return
+        self._copy_image(image)
+        self.status.showMessage(f"Snapshot copied as PNG · {image.width()} × {image.height()} px", 6000)
+
+    @staticmethod
+    def _copy_image(image: QImage) -> None:
         png = QByteArray()
         buffer = QBuffer(png)
         buffer.open(QIODevice.OpenModeFlag.WriteOnly)
@@ -5100,7 +5327,6 @@ class MainWindow(QMainWindow):
         data.setImageData(image)
         data.setData("image/png", png)
         QApplication.clipboard().setMimeData(data)
-        self.status.showMessage(f"Snapshot copied as PNG · {image.width()} × {image.height()} px", 6000)
 
     def _snapshot_changed(self, rect: tuple[float, float, float, float], live: bool) -> None:
         self.snapshot_frame = tuple(float(v) for v in rect)
@@ -5117,7 +5343,7 @@ class MainWindow(QMainWindow):
         extras = (self.snapshot_frame, tuple(l.frozen() for l in self.parking_lots),
                   tuple(t.frozen() for t in self.envelope_templates),
                   tuple(sorted(self.site.items())) if self.site else None,
-                  frozenset(self.boundary_handles), frozenset(self.hidden_handles), tuple(self.sketch_elements))
+                  frozenset(self.boundary_handles), frozenset(self.hidden_handles), tuple(self.sketch_elements), self.section)
         return (extras, self.units_spin.value(), tuple(
             (p.id, p.name, p.vehicle_id, p.color, tuple(p.points), tuple(p.reverse_segments), tuple(p.vehicle_stations),
              active if p.id == self.active_path_id else p.settings, PathPose.of(p),
@@ -5167,7 +5393,7 @@ class MainWindow(QMainWindow):
                           self.snapshot_frame, list(self.parking_lots),
                           list(self.envelope_templates), dict(self.site) if self.site else None,
                           sorted(self.boundary_handles), sorted(self.hidden_handles),
-                          list(self.sketch_elements))
+                          list(self.sketch_elements), self.section)
 
     def _write_project(self, target: Path, *, quiet: bool = False) -> bool:
         try:
@@ -7724,12 +7950,15 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-def main() -> None:
+def main(extend: Callable[[MainWindow], None] | None = None) -> None:
+    """Run the app. ``extend`` may add to the window before it is shown."""
     setup_logging()
     app = QApplication(sys.argv)
     app.setApplicationName("OpenArch Swept Paths")
     app.setWindowIcon(QIcon(str(asset_path("app-icon.svg"))))
     window = MainWindow()
+    if extend is not None:
+        extend(window)
     window.show()
     if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
         QTimer.singleShot(0, lambda: window.load_drawing(sys.argv[1]))

@@ -13,6 +13,7 @@ from openarchsp.project import PathPose, calculate_path, load_project
 
 import ezdxf
 from ezdxf.document import Drawing
+from ezdxf.path import make_path
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QPainterPath, QPen
 from PySide6.QtWidgets import QGraphicsScene
@@ -61,7 +62,21 @@ def _entity_path(entity: object) -> QPainterPath | None:
     kind = entity.dxftype()
     path = QPainterPath()
 
-    if kind == "LINE":
+    if kind in ("ELLIPSE", "SPLINE") or kind == "LWPOLYLINE" and entity.has_arc or (
+            kind == "POLYLINE" and entity.has_arc and entity.is_2d_polyline):
+        # Curves: flattened to within a tenth of a percent of their own size.
+        curve = make_path(entity)
+        ends = [(p.x, p.y) for p in curve.control_vertices()]
+        size = math.dist(*(tuple(pick(axis) for axis in zip(*ends)) for pick in (min, max))) if ends else 0.0
+        if size <= 0:
+            return None
+        points = [(p.x, p.y) for p in curve.flattening(size / 5000)]
+        path.moveTo(*_xy(points[0]))
+        for point in points[1:]:
+            path.lineTo(*_xy(point))
+        if getattr(entity, "closed", False) or getattr(entity, "is_closed", False):
+            path.closeSubpath()
+    elif kind == "LINE":
         path.moveTo(*_xy(entity.dxf.start))
         path.lineTo(*_xy(entity.dxf.end))
     elif kind in ("LWPOLYLINE", "POLYLINE"):
@@ -85,7 +100,7 @@ def _entity_path(entity: object) -> QPainterPath | None:
         start = float(entity.dxf.start_angle)
         end = float(entity.dxf.end_angle)
         sweep = (end - start) % 360.0
-        steps = max(8, math.ceil(sweep / 5.0))
+        steps = max(8, math.ceil(sweep))
         for index in range(steps + 1):
             angle = math.radians(start + sweep * index / steps)
             x = float(entity.dxf.center.x) + radius * math.cos(angle)
@@ -152,6 +167,36 @@ def prepare_background(source: Path, directory: Path, progress: Callable[[str, i
                 except ValueError as error:
                     warnings.append(f"{path.name}: {error}")
     return document, project, shapes, rendered, warnings, entities
+
+
+def _exploded(entities, depth: int = 0):
+    """The entities, with blocks replaced by what is in them."""
+    for entity in entities:
+        if entity.dxftype() == "INSERT" and depth < 8:
+            yield from _exploded(entity.virtual_entities(), depth + 1)
+        else:
+            yield entity
+
+
+def prepare_section(source: Path, target: Path, progress: Callable[[str, int], None]):
+    """Copy a section drawing to ``target`` as DXF and read its lines off the GUI thread."""
+    if source != target:
+        if source.suffix.lower() == ".dwg":
+            progress("Converting DWG to DXF…", -1)
+            convert_dwg_to_dxf(source, target)
+        else:
+            progress("Reading drawing…", -1)
+            shutil.copyfile(source, target)
+    progress("Reading DXF geometry…", -1)
+    document = read_dxf(target)
+    entities = []
+    for index, entity in enumerate(_exploded(document.modelspace())):
+        shape = _entity_path(entity)
+        if shape is not None:
+            entities.append((str(index), shape))
+    if not entities:
+        raise ValueError("There are no lines in this drawing's model space.")
+    return document.header, batch_paths(entities), entities
 
 
 BACKGROUND_COLOR = "#89939e"

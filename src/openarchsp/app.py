@@ -6910,6 +6910,10 @@ class MainWindow(QMainWindow):
                 if not result.path_complete and any(self.active_path.reverse_segments):
                     state = (" · the vehicle lost the path on a reverse leg: reversing is only "
                              "tracked on straight or gently curved legs")
+                elif not result.path_complete:
+                    missed = math.dist(result.steer_axle_path[-1], result.target_steer_axle_path[-1])
+                    state = (f" · the vehicle misses a stop by {missed:.2f} m and ends there: "
+                             "give it a longer leg or a wider turn")
                 route_gears = list(self.active_path.reverse_segments)
                 if self.view.drawing_mode:
                     route_gears.append(bool(self.active_path.settings and self.active_path.settings.reverse))

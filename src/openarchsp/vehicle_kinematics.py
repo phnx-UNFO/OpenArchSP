@@ -223,6 +223,8 @@ REVERSE_DIVERGENCE_LIMIT_M = 6.0
 CURVE_SPACING_M = 0.1
 # The vehicle has arrived when it is this close to the end of a leg.
 STOP_TOLERANCE_M = 0.001
+# Level with the end of a leg but further than this to the side, the vehicle has missed it.
+ARRIVAL_LIMIT_M = 0.5
 # With dry steering, the wheels ease from the angle they set off with over this distance.
 DRY_STEER_EASE_M = 1.0
 # Vertices closer than this to a straight run are dropped from the swept outline.
@@ -545,6 +547,18 @@ def _heading_at_distance(
     return start.heading_rad + _wrap_angle(end.heading_rad - start.heading_rad) * fraction
 
 
+def _curvature_at_distance(
+    distance: float, samples: Sequence[RouteSample], distances: Sequence[float]
+) -> float:
+    """Curvature of the path at ``distance`` along it; beyond its end it runs straight."""
+    if distance >= distances[-1]:
+        return 0.0
+    index = max(0, min(len(samples) - 2, bisect_right(distances, distance) - 1))
+    start, end = samples[index], samples[index + 1]
+    fraction = max(0.0, (distance - start.distance_m) / (end.distance_m - start.distance_m))
+    return start.curvature_per_m + (end.curvature_per_m - start.curvature_per_m) * fraction
+
+
 def _path_following_steer(
     front: Point, heading: float, projected: Point, path_heading: float, recovery_m: float
 ) -> float:
@@ -556,6 +570,21 @@ def _path_following_steer(
     """
     offset = _dot(_sub(projected, front), _normal(path_heading))
     return _wrap_angle(path_heading + math.atan(offset / recovery_m) - heading)
+
+
+def _reversing_steer(
+    rear: Point, heading: float, aim: Point, path_heading: float, path_curvature: float,
+    steer_axle_m: float, recovery_m: float,
+) -> float:
+    """Wheel angle that keeps the rear axle on the path while reversing.
+
+    The wheels take the angle the path's own curve needs, plus a correction
+    that brings the vehicle back onto the path within about ``recovery_m``.
+    """
+    offset = _dot(_sub(aim, rear), _normal(path_heading))
+    wanted = path_heading + math.atan(offset / recovery_m)
+    error = _wrap_angle(wanted - heading - math.pi)
+    return math.atan(-steer_axle_m * (path_curvature + error / recovery_m))
 
 
 def _rectangle(reference: Point, heading: float, unit: VehicleUnitGeometry) -> Polygon:
@@ -764,7 +793,7 @@ def simulate_combination(
         direction_sign = -1.0 if segment_reverse else 1.0
         if segment_reverse:
             # Reversing, the rear axle leads and is the axle held on the path.
-            _rear_point, rear_s, rear_segment, path_error = _project_onto_path(
+            rear_point, rear_s, rear_segment, path_error = _project_onto_path(
                 rear_axle, target_samples, rear_segment, projection_segments
             )
             rear_progress = max(rear_progress, rear_s)
@@ -780,14 +809,29 @@ def simulate_combination(
             break
         distance_to_end = math.dist(front, target_samples[-1].point)
         remaining = total_target_length - progress
-        if remaining <= STOP_TOLERANCE_M and distance_to_end <= max(0.5, 2 * spacing_m):
-            path_complete = True
+        if remaining <= STOP_TOLERANCE_M and (
+            not segment_reverse or rear_progress >= total_target_length - STOP_TOLERANCE_M
+        ):
+            # Level with the last waypoint. Too far to the side, the vehicle has
+            # missed it, and driving on would only add ground it never needs.
+            path_complete = distance_to_end <= ARRIVAL_LIMIT_M
             break
         # Shorten the last step to stop on the waypoint. The steer axle covers
         # more ground than the rear one while the wheels are turned.
         step_s = max(1e-4, min(dt, remaining * math.cos(steering_angle) / speed)) if remaining > 0 else dt
 
-        if segment_reverse:
+        if segment_reverse and dry_steering:
+            # Reversing, the rear axle leads: hold it on the path.
+            if past_end > 0:
+                # Beyond the end, carry on straight so the front axle can arrive.
+                rear_point = _add(end_point, _scale(_unit(end_heading), past_end))
+            desired_steering = _reversing_steer(
+                rear_axle, heading, rear_point,
+                _heading_at_distance(rear_s, target_samples, target_distances),
+                _curvature_at_distance(rear_s, target_samples, target_distances),
+                geometry.steer_axle_m, max(1.0, geometry.steer_axle_m / 2),
+            )
+        elif segment_reverse:
             # Reversing, the rear axle leads: steer it along the path the way a
             # driver does. Tracking the trailing steer axle instead is unstable,
             # and the body swings off any line that is not exactly straight.

@@ -73,6 +73,15 @@ class StandardVehicleGeometryTests(unittest.TestCase):
                     if not reverse:
                         self.assertLess(result.maximum_path_error_m, 0.05)
 
+    def test_vehicle_that_misses_its_stop_ends_there(self) -> None:
+        geometry = standard_vehicle_geometries()["passenger-vehicle-5-2"]
+        result = simulate_route(
+            [(0, 0), (14, 0), (20, 4), (32, 4)], geometry, corner_radius_m=12.5,
+            stop_indices=[1, 2], stop_steer_deg={1: -35, 2: -35},
+        )
+        self.assertFalse(result.path_complete)
+        self.assertLess(result.path_length_m, 35)
+
     def test_vehicle_stops_on_its_waypoints(self):
         geometry = self.profiles["passenger-vehicle-5-2"]
         route = [(0, 0), (20, 0), (20, 16), (6, 16)]
@@ -82,7 +91,7 @@ class StandardVehicleGeometryTests(unittest.TestCase):
                     result = simulate_route(route, geometry, corner_radius_m=8, dry_steering=dry, reverse=reverse,
                                             stop_indices=[2] if not reverse else [])
                     self.assertTrue(result.path_complete)
-                    self.assertLess(math.dist(result.steer_axle_path[-1], route[-1]), 0.3 if reverse else 0.05)
+                    self.assertLess(math.dist(result.steer_axle_path[-1], route[-1]), 0.3 if reverse and not dry else 0.05)
                     self.assertFalse(dry and result.steering_rate_saturated)
 
     def test_swept_area_hardly_depends_on_the_step(self):

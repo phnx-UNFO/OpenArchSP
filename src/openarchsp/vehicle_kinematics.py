@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from collections.abc import Sequence
+from itertools import accumulate
 
 from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
+from openarchsp.manoeuvre import DRY_TURN_PER_M, ON_POINT_M, REACH_LIMIT_M, drive_between_stops
 from openarchsp.swept_path import swept_spans
 
 Point = tuple[float, float]
@@ -215,6 +217,9 @@ class SimulationResult:
     maximum_path_error_m: float
     path_complete: bool
     dry_steering: bool = False
+    # A parking manoeuvre's pose at each waypoint it drove to, and what to know about it.
+    waypoint_poses: tuple[int, ...] = ()
+    note: str = ""
 
 
 # Beyond this tracking error on a reverse leg the vehicle has lost the path.
@@ -225,6 +230,8 @@ CURVE_SPACING_M = 0.1
 STOP_TOLERANCE_M = 0.001
 # Level with the end of a leg but further than this to the side, the vehicle has missed it.
 ARRIVAL_LIMIT_M = 0.5
+# A parking manoeuvre that misses a waypoint by more than this is not drawn towards it.
+SHOWN_MISS_M = 1.5
 # With dry steering, the wheels ease from the angle they set off with over this distance.
 DRY_STEER_EASE_M = 1.0
 # Reversing with dry steering, the wheels turn into a curve over twice this distance.
@@ -753,7 +760,6 @@ def simulate_combination(
         source_cursor = best_leg
         target_route_segments.append(best_leg)
 
-    lead = geometry.units[0]
     speed = speed_kmh / 3.6
     dt = min(integration_step_s, spacing_m / speed)
     maximum_steer = math.radians(geometry.max_steer_deg)
@@ -906,7 +912,38 @@ def simulate_combination(
 
     if len(lead_poses) < 2:
         raise ValueError("The vehicle cannot set off along this path. Check its start position and first leg.")
+    return _driven_result(
+        geometry, lead_poses, steering, steer_points, actual_distances, step_times,
+        [sample.point for sample in target_samples], dry_steering=dry_steering,
+        end_steer_deg=end_steer_deg, initial_trailer_headings=initial_trailer_headings,
+        envelope_pose_stride=envelope_pose_stride, max_poses=max_poses,
+        maximum_steer_rate=maximum_steer_rate, steering_rate_saturated=steering_rate_saturated,
+        maximum_path_error=maximum_path_error, path_complete=path_complete,
+    )
 
+
+def _driven_result(
+    geometry: CombinationGeometry,
+    lead_poses: Sequence[tuple[Point, float]],
+    steering: list[float],
+    steer_points: Sequence[Point],
+    actual_distances: Sequence[float],
+    step_times: Sequence[float],
+    target_points: Sequence[Point],
+    *,
+    dry_steering: bool,
+    end_steer_deg: float | None,
+    initial_trailer_headings: Sequence[float] | None,
+    envelope_pose_stride: int,
+    max_poses: int,
+    maximum_steer_rate: float,
+    steering_rate_saturated: bool,
+    maximum_path_error: float,
+    path_complete: bool,
+) -> SimulationResult:
+    """Towed units, wheel traces and swept area for the way the lead unit was driven."""
+    lead = geometry.units[0]
+    maximum_steer = math.radians(geometry.max_steer_deg)
     # Steering changes made while stopped at the end are not travel and are
     # left out of the steering-rate check.
     travel_steering = list(steering)
@@ -1077,7 +1114,7 @@ def simulate_combination(
     return SimulationResult(
         envelope,
         tuple(sample.point for sample in samples),
-        tuple(sample.point for sample in target_samples),
+        tuple(target_points),
         tuple(math.degrees(value) for value in steering),
         tuple(trajectories),
         offtracking,
@@ -1113,6 +1150,7 @@ def merge_simulation_results(results: Sequence[SimulationResult], complete: bool
             wheels,
             tuple(value for leg in legs for value in leg.articulation_deg),
         ))
+    offsets = [0, *accumulate(len(result.steering_angles_deg) for result in results)]
     offtracking: dict[str, float] = {}
     for result in results:
         for key, value in result.offtracking_by_axle_m.items():
@@ -1133,6 +1171,8 @@ def merge_simulation_results(results: Sequence[SimulationResult], complete: bool
         max(result.maximum_path_error_m for result in results),
         complete,
         results[0].dry_steering,
+        tuple(index + offset for result, offset in zip(results, offsets) for index in result.waypoint_poses),
+        next((result.note for result in reversed(results) if result.note), ""),
     )
 
 
@@ -1199,3 +1239,117 @@ def simulate_route(
         start_point = result.steer_axle_path[-1]
     complete = len(results) == len(bounds) - 1 and all(result.path_complete for result in results)
     return merge_simulation_results(results, complete)
+
+
+def simulate_manoeuvre(
+    route: Sequence[Point],
+    geometry: CombinationGeometry,
+    *,
+    reverse_segments: Sequence[bool],
+    waypoint_steer_deg: dict[int, float | None] | None = None,
+    stop_indices: Sequence[int] = (),
+    start_heading_rad: float | None = None,
+    start_steer_deg: float = 0.0,
+    end_steer_deg: float | None = None,
+    speed_kmh: float = 5.0,
+    lock_to_lock_s: float = 6.0,
+    dry_steering: bool = False,
+    envelope_pose_stride: int = 1,
+) -> SimulationResult:
+    """Drive a parking manoeuvre: from waypoint to waypoint on the wheel angles set there.
+
+    The first waypoint is the steer axle's start. After it, a waypoint is where
+    the leading axle goes: the steer axle driving forward, the rear axle in
+    reverse. ``waypoint_steer_deg`` holds the wheel angles chosen at waypoints;
+    where there is none, the manoeuvre finds the gentlest. A gear change is a stop.
+    """
+    geometry.validate()
+    points = [(float(x), float(y)) for x, y in route]
+    gears = list(reverse_segments)
+    if len(points) < 2:
+        raise ValueError("Draw a path with at least two distinct points.")
+    if len(gears) != len(points) - 1:
+        raise ValueError("Travel directions must be provided for each route segment.")
+    if speed_kmh <= 0 or lock_to_lock_s <= 0:
+        raise ValueError("Speed and steering lock-to-lock time must be positive.")
+    steer_at = dict(waypoint_steer_deg or {})
+    last = len(points) - 1
+    if end_steer_deg is not None:
+        steer_at[last] = end_steer_deg
+    stops = {index for index in stop_indices if 0 < index < last}
+    stops |= {index for index in range(1, last) if gears[index] != gears[index - 1]}
+    bounds = [0, *sorted(stops), last]
+    maximum_steer = math.radians(geometry.max_steer_deg)
+    speed = speed_kmh / 3.6
+    maximum_steer_rate = 2 * maximum_steer / lock_to_lock_s
+    turn_per_m = DRY_TURN_PER_M if dry_steering else maximum_steer_rate / speed
+    heading = start_heading_rad if start_heading_rad is not None else (
+        math.atan2(points[1][1] - points[0][1], points[1][0] - points[0][0]) + (math.pi if gears[0] else 0.0))
+    rear = _sub(points[0], _scale(_unit(heading), geometry.steer_axle_m))
+    steer: float | None = math.radians(start_steer_deg)
+    arrived = steer
+    trailers: list[float] | None = None
+    results: list[SimulationResult] = []
+    note, complete = "", True
+    for first, final in zip(bounds, bounds[1:]):
+        gear = gears[first]
+        targets = points[first + 1:final + 1]
+        drive = drive_between_stops(
+            rear, heading, targets, wheelbase=geometry.steer_axle_m, reverse=gear, limit=maximum_steer,
+            turn_per_m=turn_per_m, start_steer=steer,
+            # Before a gear change the wheels arrive as they must, and are turned standing.
+            set_steer=[None if steer_at.get(index) is None or index < last and gears[index] != gear
+                       else math.radians(steer_at[index]) for index in range(first + 1, final + 1)],
+        )
+        ahead = _dot(_sub(targets[0], rear), _unit(heading)) * (-1.0 if gear else 1.0) - (
+            0.0 if gear else geometry.steer_axle_m)
+        worst = max(range(len(drive.misses)), key=drive.misses.__getitem__)
+        miss = drive.misses[worst]
+        if miss > ON_POINT_M:
+            note = f"passes {miss:.2f} m from waypoint {first + worst + 2}"
+        if miss > REACH_LIMIT_M:
+            complete = False
+            number, axle = first + worst + 2, "rear" if gear else "front"
+            note = (f"waypoint {number} is out of reach in {'reverse' if gear else 'forward'}: the {axle} axle "
+                    f"gets within {miss:.2f} m. Move it, change the gear, or set other wheels at waypoint {number - 1}"
+                    + ("" if dry_steering else ", or allow dry steering"))
+            if miss > SHOWN_MISS_M:
+                note = (f"waypoint {number} cannot be reached in {'reverse' if gear else 'forward'} from waypoint "
+                        f"{number - 1}. Change the gear, or move it further in the direction of travel")
+                if worst == 0 and -geometry.steer_axle_m <= ahead <= 0:
+                    note = (f"waypoint {number} is too close to waypoint {number - 1}: move it at least "
+                            f"{geometry.steer_axle_m:.1f} m away, as {'in reverse' if gear else 'driving forward'} "
+                            f"a waypoint is where the {axle} axle goes")
+                # Keep the legs before it, which are fine.
+                reached = drive.arrivals[worst - 1] + 1 if worst else 0
+                drive = replace(
+                    drive, rear=drive.rear[:reached], headings=drive.headings[:reached],
+                    steering=drive.steering[:reached], steer_points=drive.steer_points[:reached],
+                    arrivals=drive.arrivals[:worst], misses=drive.misses[:worst])
+        if len(drive.rear) < 2:
+            break
+        distances = [0.0, *accumulate(math.dist(a, b) for a, b in zip(drive.steer_points, drive.steer_points[1:]))]
+        step_times = [max(1e-6, math.dist(a, b) / speed) for a, b in zip(drive.rear, drive.rear[1:])]
+        standing = steer_at.get(final) if complete else None
+        result = _driven_result(
+            geometry, list(zip(drive.rear, drive.headings)), list(drive.steering), drive.steer_points,
+            distances, step_times, drive.rear if gear else drive.steer_points, dry_steering=dry_steering,
+            # Wheels not yet at the chosen angle are turned after stopping.
+            end_steer_deg=standing if final == last else None,
+            initial_trailer_headings=trailers, envelope_pose_stride=envelope_pose_stride,
+            max_poses=60_000, maximum_steer_rate=maximum_steer_rate, steering_rate_saturated=False,
+            maximum_path_error=max(drive.misses, default=0.0), path_complete=complete,
+        )
+        poses = drive.arrivals if first else (0, *drive.arrivals)
+        results.append(replace(result, waypoint_poses=poses, note=note))
+        if not complete:
+            break
+        rear, heading, arrived = drive.rear[-1], drive.headings[-1], drive.steering[-1]
+        trailers = [unit.headings_rad[-1] for unit in result.units[1:]]
+        chosen = steer_at.get(final)
+        # Standing still the wheels can be turned: to the chosen angle, or to what the next leg needs.
+        steer = math.radians(chosen) if chosen is not None else None if dry_steering else arrived
+    if not results:
+        raise ValueError(note[0].upper() + note[1:] + ".")
+    merged = merge_simulation_results(results, complete)
+    return replace(merged, note=note)

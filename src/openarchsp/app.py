@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QCommandLinkButton,
     QDockWidget,
     QDialog,
     QDialogButtonBox,
@@ -116,8 +117,8 @@ from openarchsp.sketch import CLICKS as SKETCH_CLICKS, PROMPTS as SKETCH_PROMPTS
 from openarchsp import sketch as sketching
 from openarchsp.project_setup import USER_LIBRARY_SOURCE, LocationDialog, VehicleLibraryDialog, format_lot_plan, format_site_address
 from openarchsp.project import (
-    PathPose, PathSettings, Project, SweptPathDocument, calculate_path, enforce_gears, is_stop,
-    save_project, shift_stops_for_delete, shift_stops_for_insert,
+    CHECK_NAMES, PARKING_CHECK, PASSAGE_CHECK, PathPose, PathSettings, Project, SweptPathDocument,
+    calculate_path, enforce_gears, save_project, set_gear_from, set_leg_gear, shift_stops_for_delete, shift_stops_for_insert,
 )
 from openarchsp.placement import (
     END_WAYPOINT_COLOR,
@@ -127,6 +128,7 @@ from openarchsp.placement import (
     CollapsibleSection,
     GripItem,
     HitPathItem,
+    RouteLineItem,
     STOP_WAYPOINT_COLOR,
     ProtractorItem,
     SnapshotFrameItem,
@@ -800,6 +802,50 @@ class LoadingDialog(QDialog):
         pass
 
 
+class CheckDialog(QDialog):
+    """Asks what a new path is for."""
+
+    TEXT = {
+        PARKING_CHECK: ("check-parking", "Parking and tight turns. The vehicle drives from waypoint to waypoint on the "
+                                         "wheel angles and gears you set there."),
+        PASSAGE_CHECK: ("check-passage", "Driving through. The front axle follows the drawn path, with its corners "
+                                         "rounded to the waypoint turn radius."),
+    }
+
+    def __init__(self, current: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("New path")
+        self.choice: str | None = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        layout.addWidget(QLabel("What do you want to check?"))
+        for check, (icon, text) in self.TEXT.items():
+            button = QCommandLinkButton(CHECK_NAMES[check], text)
+            button.setIcon(action_icon(icon))
+            button.setIconSize(QSize(30, 30))
+            button.setMinimumWidth(430)
+            button.clicked.connect(lambda _checked=False, value=check: self._choose(value))
+            button.setAutoDefault(True)
+            button.setDefault(check == current)
+            if check == current:
+                button.setFocus()
+            layout.addWidget(button)
+        note = QLabel("You can change this later in the Path tab.")
+        note.setStyleSheet("color: #838c92; font-size: 11px;")
+        layout.addWidget(note)
+
+    def _choose(self, check: str) -> None:
+        self.choice = check
+        self.accept()
+
+    @classmethod
+    def ask(cls, current: str, parent: QWidget | None = None) -> str | None:
+        dialog = cls(current, parent)
+        dialog.exec()
+        return dialog.choice
+
+
 class WaypointItem(QGraphicsEllipseItem):
     """Screen-sized draggable route handle."""
 
@@ -1283,7 +1329,10 @@ class MainWindow(QMainWindow):
         self.active_path_id = self.swept_paths[0].id
         self._path_switching = False
         self.route_items: list[object] = []
-        self.route_line_item: QGraphicsPathItem | None = None
+        self.route_line_item: RouteLineItem | None = None
+        self._selected_leg: int | None = None       # segment picked on the active path
+        self._route_drag_from: list | None = None   # waypoints before a drag of the path
+        self._placement_check: str | None = None
         self.other_path_items: list[object] = []
         self.hover_items: list[object] = []
         self.trace_items: list[object] = []
@@ -1415,6 +1464,7 @@ class MainWindow(QMainWindow):
         self.steering_limit_spin.valueChanged.connect(self._vehicle_dimensions_changed)
         self.lock_to_lock_spin.valueChanged.connect(self._vehicle_dimensions_changed)
         self.dry_steering_check.toggled.connect(self._vehicle_dimensions_changed)
+        self.check_combo.currentIndexChanged.connect(self._check_changed)
         self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(100)
@@ -1737,6 +1787,7 @@ class MainWindow(QMainWindow):
             start_steer_deg=source.start_steer_deg,
             end_steer_deg=source.end_steer_deg,
             full_stops=dict(source.full_stops),
+            pass_steer=dict(source.pass_steer),
         )
         self.swept_paths.append(path)
         self._refresh_path_picker()
@@ -1780,7 +1831,7 @@ class MainWindow(QMainWindow):
         self._preview_generation += 1
         self._hover_point = None
         self._stop_vehicle_station_mode()
-        self._focused_waypoint = None
+        self._focused_waypoint = self._selected_leg = None
         self.view.drawing_mode = False
         self.finish_action.setEnabled(False)
         self.draw_action.setChecked(False)
@@ -1894,6 +1945,13 @@ class MainWindow(QMainWindow):
         form.addRow("Length (m)", self.length_spin)
         form.addRow("Width (m)", self.width_spin)
         section_title("Path settings")
+        self.check_combo = QComboBox()
+        for check, name in CHECK_NAMES.items():
+            self.check_combo.addItem(name, check)
+        self.check_combo.setCurrentIndex(self.check_combo.findData(PASSAGE_CHECK))
+        self.check_combo.setToolTip("\n".join(f"{CHECK_NAMES[check]}: {text}"
+                                              for check, (_icon, text) in CheckDialog.TEXT.items()))
+        form.addRow("Check", self.check_combo)
         self.corner_radius_spin = self._dimension_spin(100.0, 12.5)
         self.corner_radius_spin.setToolTip(
             "Radius used to round path waypoints into tangential turns."
@@ -2172,7 +2230,7 @@ class MainWindow(QMainWindow):
         indices = self._waypoint_pose_indices()
         path = self.active_path
         marks, cursor = [], 0
-        last = len(indices) - 1
+        last = len(self.route_points) - 1
         for order, pose in enumerate(indices):
             while cursor < len(frames) - 1 and frames[cursor][0] < pose - 1e-9:
                 cursor += 1
@@ -2592,7 +2650,7 @@ class MainWindow(QMainWindow):
         self.draw_action.setIcon(action_icon("draw-path"))
         self.draw_action.setCheckable(True)
         self.draw_action.setEnabled(False)
-        self.draw_action.triggered.connect(self.set_drawing_mode)
+        self.draw_action.triggered.connect(self._draw_triggered)
 
         self.finish_action = QAction("Finish path", self)
         self.finish_action.setIcon(action_icon("finish-path"))
@@ -2816,6 +2874,17 @@ class MainWindow(QMainWindow):
             "Click to place the design vehicle, move the pointer to turn it, click again to fix the start"
         )
         self.place_vehicle_action.triggered.connect(self._place_vehicle_triggered)
+        self.check_actions: dict[str, QAction] = {}
+        check_group = QActionGroup(self)
+        for check, (icon, text) in CheckDialog.TEXT.items():
+            action = QAction(action_icon(icon), CHECK_NAMES[check].removesuffix(" check"), self)
+            action.setCheckable(True)
+            action.setChecked(check == self._path_check())
+            action.setToolTip(f"{CHECK_NAMES[check]}: {text}")
+            action.triggered.connect(lambda _checked=False, value=check: self._set_check(value))
+            check_group.addAction(action)
+            self.check_actions[check] = action
+        ribbon_grid(path_tab, "Check", list(self.check_actions.values()))
         ribbon_grid(path_tab, "Vehicle", [self.ribbon_vehicle_combo, self.place_vehicle_action])
 
         # Draw path: by clicking a line of waypoints, or along a picked line.
@@ -3366,7 +3435,7 @@ class MainWindow(QMainWindow):
                 tuple(p.vehicle_stations),
                 self._settings() if p.id == self.active_path_id else p.settings,
                 p.start_heading_deg, p.start_steer_deg, p.end_steer_deg,
-                tuple(sorted(p.full_stops.items())),
+                tuple(sorted(p.full_stops.items())), tuple(sorted(p.pass_steer.items())),
             ) for p in self.swept_paths),
             self.active_path_id, self.units_spin.value(),
             dict(self.vehicle_definitions), dict(self.vehicle_geometries),
@@ -3424,7 +3493,7 @@ class MainWindow(QMainWindow):
                               settings=p.settings, start_heading_deg=p.start_heading_deg,
                               start_steer_deg=p.start_steer_deg,
                               end_steer_deg=p.end_steer_deg,
-                              full_stops=dict(p.full_stops)) for p in state.paths
+                              full_stops=dict(p.full_stops), pass_steer=dict(p.pass_steer)) for p in state.paths
         ]
         for index, restored in enumerate(self.swept_paths):
             previous = previous_paths.get(restored.id)
@@ -4757,6 +4826,8 @@ class MainWindow(QMainWindow):
             stop.setChecked(index in self.active_path.full_stops)
             stop.setEnabled(0 < index < len(self.route_points) - 1)
             stop.toggled.connect(lambda on: self._full_stop_toggled(on))
+            if index < len(self.active_path.reverse_segments):
+                self._add_gear_actions(menu, "from here", self.active_path.reverse_segments[index])
             menu.addAction(action_icon("steering"), "Steering controls…", self._show_steering_dock)
             menu.addAction(action_icon("insert-waypoint"), "Insert waypoint", self.arm_waypoint_insert)
             menu.addSeparator()
@@ -4764,6 +4835,12 @@ class MainWindow(QMainWindow):
         elif kind == "path":
             if value != self.active_path_id:
                 self._activate_path(value)
+            line = self.route_line_item
+            leg = line.leg_at(self.view.mapToScene(self.view.mapFromGlobal(global_pos))) if line is not None else None
+            if leg is not None and leg < len(self.active_path.reverse_segments):
+                self._add_gear_actions(menu, f"in segment {leg + 1} to {leg + 2}",
+                                       self.active_path.reverse_segments[leg], leg)
+                menu.addSeparator()
             menu.addAction(action_icon("rename"), "Rename…", self.rename_swept_path)
             menu.addAction(action_icon("copy-path"), "Copy path", self.copy_swept_path)
             menu.addAction(action_icon("path-line"), "Continue drawing", lambda: (
@@ -4819,6 +4896,19 @@ class MainWindow(QMainWindow):
         if run:
             menu.exec(global_pos)
         return menu
+
+    def _add_gear_actions(self, menu: QMenu, where: str, current: bool, leg: int | None = None) -> None:
+        def choose(reverse: bool) -> None:
+            if leg is not None:
+                self._set_waypoint_focus(None)
+                self._select_active_route()
+                self._set_selected_leg(leg)
+            self._waypoint_gear_changed(reverse)
+
+        for reverse, name, icon in ((False, "Forward", "direction-forward"), (True, "Reverse", "direction-reverse")):
+            action = menu.addAction(action_icon(icon), f"{name} {where}", lambda r=reverse: choose(r))
+            action.setCheckable(True)
+            action.setChecked(reverse == current)
 
     # Parking ----------------------------------------------------------------
 
@@ -5548,6 +5638,7 @@ class MainWindow(QMainWindow):
             field.name: (
                 self.dry_steering_check.isChecked() if field.name == "dry_steering"
                 else self.reverse_action.isChecked() if field.name == "reverse"
+                else self._path_check() if field.name == "check"
                 else getattr(self, field.name + "_spin").value()
             ) for field in fields(PathSettings)
         })
@@ -5559,8 +5650,39 @@ class MainWindow(QMainWindow):
                     self.dry_steering_check.setChecked(settings.dry_steering)
                 elif field.name == "reverse":
                     self.reverse_action.setChecked(settings.reverse)
+                elif field.name == "check":
+                    self._set_check(settings.check)
                 else:
                     getattr(self, field.name + "_spin").setValue(getattr(settings, field.name))
+
+    def _path_check(self) -> str:
+        return str(self.check_combo.currentData())
+
+    def _set_check(self, check: str) -> None:
+        self.check_combo.setCurrentIndex(self.check_combo.findData(check))
+
+    @undoable("Change path check")
+    def _check_changed(self, _index: int) -> None:
+        check = self._path_check()
+        self.check_actions[check].setChecked(True)
+        # A parking manoeuvre has no line with rounded corners to follow.
+        rounded = check == PASSAGE_CHECK
+        self.corner_radius_spin.setEnabled(rounded)
+        self.minimum_radius_button.setEnabled(rounded)
+        self.minimum_radius_action.setEnabled(rounded)
+        self._vehicle_dimensions_changed()
+        if not self._path_switching:
+            self._load_steering_panel()
+            self.status.showMessage(f"{self.active_path.name}: {CHECK_NAMES[check].lower()}")
+
+    def _draw_triggered(self, on: bool) -> None:
+        if on and self.document is not None and not self.route_points:
+            check = CheckDialog.ask(self._path_check(), self)
+            if check is None:
+                self.draw_action.setChecked(False)
+                return
+            self._set_check(check)
+        self.set_drawing_mode(on)
 
     def _sync_direction_action(self) -> None:
         self.reverse_action.blockSignals(True)
@@ -5718,6 +5840,11 @@ class MainWindow(QMainWindow):
 
     def _place_vehicle_triggered(self, checked: bool) -> None:
         if checked:
+            check = CheckDialog.ask(self._path_check(), self) if self.document is not None else None
+            if check is None:
+                self.place_vehicle_action.setChecked(False)
+                return
+            self._placement_check = check
             self.begin_vehicle_placement()
         else:
             self.cancel_vehicle_placement()
@@ -5747,7 +5874,7 @@ class MainWindow(QMainWindow):
     def cancel_vehicle_placement(self) -> None:
         active = bool(self.view.placement_stage)
         self.view.placement_stage = ""
-        self._placement_anchor = None
+        self._placement_anchor = self._placement_check = None
         self.place_vehicle_action.setChecked(False)
         self.view.setCursor(Qt.CursorShape.ArrowCursor)
         self._clear_placement_items()
@@ -5848,6 +5975,7 @@ class MainWindow(QMainWindow):
     @undoable("Place design vehicle")
     def _commit_vehicle_placement(self) -> None:
         anchor, heading, vehicle_id = self._placement_anchor, self._placement_heading, self._placement_vehicle_id
+        check = self._placement_check
         self.cancel_vehicle_placement()
         self.status.clearMessage()
         if anchor is None:
@@ -5855,6 +5983,8 @@ class MainWindow(QMainWindow):
         if self.route_points:
             # Keep the existing route: each placed vehicle starts its own path.
             self.new_swept_path()
+        if check is not None:
+            self._set_check(check)
         index = self.vehicle_combo.findData(vehicle_id)
         if index >= 0 and index != self.vehicle_combo.currentIndex():
             self.vehicle_combo.setCurrentIndex(index)
@@ -5865,6 +5995,8 @@ class MainWindow(QMainWindow):
         path.start_heading_deg = heading
         path.start_steer_deg = 0.0
         path.end_steer_deg = None
+        path.full_stops.clear()
+        path.pass_steer.clear()
         path.clearance_summary = None
         self._clear_envelope()
         self._focused_waypoint = 0
@@ -5947,6 +6079,7 @@ class MainWindow(QMainWindow):
     def _set_waypoint_focus(self, index: int | None) -> None:
         """Select one waypoint marker (or none) and show its controls."""
         self._focused_waypoint = index
+        self._set_selected_leg(None)
         self._selection_syncing = True
         try:
             for item in self.route_items:
@@ -5955,6 +6088,53 @@ class MainWindow(QMainWindow):
         finally:
             self._selection_syncing = False
         self._update_waypoint_focus()
+
+    def _set_selected_leg(self, leg: int | None) -> None:
+        self._selected_leg = leg
+        if self.route_line_item is not None:
+            self.route_line_item.leg = leg
+            self.route_line_item.update()
+
+    def _leg_picked(self, leg: int | None) -> None:
+        """The path was selected already, so this click is for the segment under it."""
+        if leg is None or not 0 <= leg < len(self.route_points) - 1:
+            return
+        self._set_selected_leg(leg)
+        self._load_steering_panel()
+        self._show_steering_dock()
+        self.status.showMessage(
+            f"{self.active_path.name}: segment {leg + 1} to {leg + 2} selected · set its gear, or drag to move it", 6000)
+
+    def _drag_route(self, leg: int | None, dx: float, dy: float, live: bool) -> None:
+        """Move the whole path, or one segment with the waypoints at its ends."""
+        if self._route_drag_from is None:
+            self._route_drag_from = list(self.route_points)
+        before = self._route_drag_from
+        moving = range(len(before)) if leg is None else (leg, leg + 1)
+        if len(before) != len(self.route_points) or max(moving) >= len(before):
+            self._route_drag_from = None
+            return
+        for index in moving:
+            x, y = before[index]
+            self.route_points[index] = (x + dx, y + dy)
+        self.active_path.clearance_summary = None
+        self._clear_envelope()
+        if live:
+            # Keep the line that holds the mouse; redraw the rest when it is let go.
+            self.route_line_item.set_points(self.route_points)
+            for item in self.route_items:
+                if isinstance(item, WaypointItem):
+                    x, y = self.route_points[item.index]
+                    item.setPos(x, -y)
+                elif item is not self.route_line_item:
+                    item.hide()
+        else:
+            self._route_drag_from = None
+            self._render_route()
+        self._queue_live_preview()
+        self._preview_fast = live
+        if not live:
+            self._record_edit("Move path" if leg is None else "Move path segment")
 
     def _has_active_path(self) -> bool:
         return any(path.id == self.active_path_id for path in self.swept_paths)
@@ -5980,6 +6160,8 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             return
         self._focused_waypoint = selected[0].index if len(selected) == 1 else None
+        if path_tag is None or selected:
+            self._set_selected_leg(None)
         self._update_waypoint_focus()
 
     def _build_steering_dock(self) -> None:
@@ -6023,6 +6205,9 @@ class MainWindow(QMainWindow):
         result = self.simulation_result
         if result is None or not result.steer_axle_path or not 0 <= index < len(self.route_points):
             return None
+        if result.waypoint_poses:
+            poses = self._waypoint_pose_indices()
+            return result.steering_angles_deg[poses[index]] if index < len(poses) else None
         if index == len(self.route_points) - 1:
             return result.steering_angles_deg[-1]
         scale = self.units_spin.value()
@@ -6034,6 +6219,11 @@ class MainWindow(QMainWindow):
 
     def _load_steering_panel(self) -> None:
         index, count = self._focused_waypoint, len(self.route_points)
+        leg = self._selected_leg
+        if leg is not None and leg < len(self.active_path.reverse_segments):
+            self.steering_panel.load_segment(leg, self.active_path.name, self.active_path.reverse_segments[leg])
+            QTimer.singleShot(0, self._fit_pinned_steering)
+            return
         if index is None or not 0 <= index < count:
             self.steering_panel.show_empty()
             QTimer.singleShot(0, self._fit_pinned_steering)
@@ -6052,11 +6242,13 @@ class MainWindow(QMainWindow):
         else:
             reverse = bool(path.settings and path.settings.reverse)
         steer = {"start": path.start_steer_deg, "end": path.end_steer_deg,
-                 "stop": path.full_stops.get(index), "through": None}[role]
+                 "stop": path.full_stops.get(index), "through": path.pass_steer.get(index)}[role]
         self.steering_panel.load(WaypointSteering(
             index, count, path.name, role, reverse, steer, self._driven_steer_at(index),
             self.steering_limit_spin.value(),
             self._effective_start_heading() if role == "start" else None,
+            parking=self._path_check() == PARKING_CHECK,
+            arrives_reverse=index > 0 and path.reverse_segments[index - 1],
         ))
         QTimer.singleShot(0, self._fit_pinned_steering)
 
@@ -6123,31 +6315,38 @@ class MainWindow(QMainWindow):
             self._load_steering_panel()
             return
         if stopped:
-            path.full_stops.setdefault(index, None)
+            path.full_stops.setdefault(index, path.pass_steer.pop(index, None))
         else:
-            path.full_stops.pop(index, None)
+            angle = path.full_stops.pop(index, None)
+            if angle is not None and self._path_check() == PARKING_CHECK:
+                path.pass_steer[index] = angle
         enforce_gears(path)
         self._render_route()
         self._apply_waypoint_change("Set full stop" if stopped else "Remove full stop", False)
         self.status.showMessage(
             f"Waypoint {index + 1}: full stop · choose the gear to set off in" if stopped
-            else f"Waypoint {index + 1}: driven through with the default mechanics"
+            else f"Waypoint {index + 1}: driven through in {'reverse' if path.reverse_segments[index] else 'forward'}"
         )
 
     def _waypoint_gear_changed(self, reverse: bool) -> None:
-        index, path = self._focused_waypoint, self.active_path
-        if index is None or not is_stop(path, index) or index == len(path.points) - 1 and index > 0:
+        """Set the gear of the selected segment, or from the selected waypoint on."""
+        index, leg, path = self._focused_waypoint, self._selected_leg, self.active_path
+        last = len(path.points) - 1
+        if leg is not None and leg < len(path.reverse_segments):
+            set_leg_gear(path, leg, reverse)
+            message = f"Segment {leg + 1} to {leg + 2}: {'reverse' if reverse else 'forward'}"
+        elif index is not None and (index < last or index == 0):
+            if index < last:
+                set_gear_from(path, index, reverse)
+            message = f"Waypoint {index + 1}: sets off in {'reverse' if reverse else 'forward'}"
+        else:
             return
-        if index < len(path.reverse_segments):
-            path.reverse_segments[index] = reverse
-            enforce_gears(path)
-        if index >= len(path.reverse_segments) - 1:
-            # The gear of the last leg is also the gear for the next leg drawn.
-            path.settings = replace(self._settings(), reverse=reverse)
-            self._sync_direction_action()
+        # The gear of the last segment is also the gear for the next one drawn.
+        path.settings = replace(self._settings(), reverse=path.reverse_segments[-1] if path.reverse_segments else reverse)
+        self._sync_direction_action()
         self._render_route()
         self._apply_waypoint_change("Change gear", False)
-        self.status.showMessage(f"Waypoint {index + 1}: sets off in {'reverse' if reverse else 'forward'}")
+        self.status.showMessage(message)
 
     def _waypoint_steering_changed(self, value: float, live: bool) -> None:
         index, path = self._focused_waypoint, self.active_path
@@ -6160,9 +6359,11 @@ class MainWindow(QMainWindow):
             path.end_steer_deg = value
         elif index in path.full_stops:
             path.full_stops[index] = value
+        elif self._path_check() == PARKING_CHECK:
+            path.pass_steer[index] = value
         else:
             return
-        self.steering_panel.steer_status.setText("Turned while stopped")
+        self.steering_panel.steer_status.setText("Set by you")
         self.steering_panel.reset_button.setEnabled(True)
         self._apply_waypoint_change("Change wheel turn", live)
 
@@ -6176,6 +6377,8 @@ class MainWindow(QMainWindow):
             path.end_steer_deg = None
         elif path.full_stops.get(index) is not None:
             path.full_stops[index] = None
+        elif index in path.pass_steer:
+            del path.pass_steer[index]
         else:
             return
         self._apply_waypoint_change("Change wheel turn", False)
@@ -6255,6 +6458,8 @@ class MainWindow(QMainWindow):
                             details.append("then " + ("reverse" if path.reverse_segments[index] else "forward"))
                         if path.full_stops[index] is not None:
                             details.append(f"wheels {path.full_stops[index]:+.1f}°")
+                    elif index in path.pass_steer:
+                        details.append(f"wheels {path.pass_steer[index]:+.1f}°")
                     child = QTreeWidgetItem([f"{index + 1} · {role}", " · ".join(details)])
                     child.setData(0, Qt.ItemDataRole.UserRole, ("waypoint", path.id, index))
                     if index == 0:
@@ -6389,7 +6594,8 @@ class MainWindow(QMainWindow):
             segments = self.active_path.reverse_segments
             if segments and segments[-1] != next_gear:
                 # A gear change needs the vehicle to stop at the current last waypoint.
-                self.active_path.full_stops.setdefault(len(self.route_points) - 1, None)
+                self.active_path.full_stops.setdefault(
+                    len(self.route_points) - 1, self.active_path.pass_steer.pop(len(self.route_points) - 1, None))
             segments.append(next_gear)
         self.route_points.append((scene_x, scene_y))
         self.active_path.clearance_summary = None
@@ -6455,6 +6661,7 @@ class MainWindow(QMainWindow):
                      else bool(self.active_path.settings and self.active_path.settings.reverse))
         self.active_path.reverse_segments.insert(best_index - 1, direction)
         self.active_path.full_stops = shift_stops_for_insert(self.active_path.full_stops, best_index)
+        self.active_path.pass_steer = shift_stops_for_insert(self.active_path.pass_steer, best_index)
         enforce_gears(self.active_path)
         self.active_path.clearance_summary = None
         self._clear_envelope()
@@ -6487,6 +6694,7 @@ class MainWindow(QMainWindow):
             for start, _end in zip(retained, retained[1:])
         ]
         self.active_path.full_stops = shift_stops_for_delete(self.active_path.full_stops, selected)
+        self.active_path.pass_steer = shift_stops_for_delete(self.active_path.pass_steer, selected)
         enforce_gears(self.active_path)
         self.active_path.clearance_summary = None
         self._clear_envelope()
@@ -6546,6 +6754,7 @@ class MainWindow(QMainWindow):
         self.active_path.start_steer_deg = 0.0
         self.active_path.end_steer_deg = None
         self.active_path.full_stops.clear()
+        self.active_path.pass_steer.clear()
         self._focused_waypoint = None
         self._refresh_vehicle_station_list()
         self._clear_envelope()
@@ -6580,14 +6789,19 @@ class MainWindow(QMainWindow):
         self._render_waypoint_pose()
 
     def _render_route(self) -> None:
+        line = self.route_line_item
+        selected = (line is not None and line.isSelected() and line.data(1) == f"path:{self.active_path_id}")
         self._selection_syncing = True
         try:
             for item in self.route_items:
                 self.view.scene.removeItem(item)
             self.route_items.clear()
             self.route_line_item = None
+            if self._selected_leg is not None and self._selected_leg >= len(self.route_points) - 1:
+                self._selected_leg = None
             if self.route_points:
                 self._render_route_line()
+                self.route_line_item.setSelected(selected)
                 last = len(self.route_points) - 1
                 for index, (x, y) in enumerate(self.route_points):
                     stop = index in self.active_path.full_stops
@@ -6624,19 +6838,15 @@ class MainWindow(QMainWindow):
         if not self.route_points:
             self.route_line_item = None
             return
-        path = QPainterPath()
-        first_x, first_y = self.route_points[0]
-        path.moveTo(first_x, -first_y)
-        for x, y in self.route_points[1:]:
-            path.lineTo(x, -y)
         pen = QPen(QColor(self.active_path.color))
         pen.setCosmetic(True)
         pen.setWidthF(2.5)
-        line_item = HitPathItem(path, f"path:{self.active_path_id}")
+        line_item = RouteLineItem(self.route_points, f"path:{self.active_path_id}", self._selected_leg,
+                                  self._leg_picked, self._drag_route)
         line_item.setPen(pen)
         line_item.setZValue(100)
-        line_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
-        line_item.setToolTip(f"{self.active_path.name} · click to select, right-click for options")
+        line_item.setToolTip(f"{self.active_path.name} · click to select it, click again for one segment · "
+                             "drag what is selected · right-click for options")
         self.view.scene.addItem(line_item)
         self.route_items.append(line_item)
         self.route_line_item = line_item
@@ -6907,7 +7117,9 @@ class MainWindow(QMainWindow):
                 )
                 self._preview_validity = "valid" if reachable else "invalid"
                 state = "" if reachable else " · candidate exceeds steering/path limits"
-                if not result.path_complete and any(self.active_path.reverse_segments):
+                if result.note:
+                    state = f" · {result.note}"
+                elif not result.path_complete and any(self.active_path.reverse_segments):
                     state = (" · the vehicle lost the path on a reverse leg: reversing is only "
                              "tracked on straight or gently curved legs")
                 elif not result.path_complete:
@@ -7136,6 +7348,13 @@ class MainWindow(QMainWindow):
         if self._waypoint_pose_cache and self._waypoint_pose_cache[0] == key:
             return self._waypoint_pose_cache[1]
         path_points = result.steer_axle_path if result is not None else []
+        if result is not None and result.waypoint_poses:
+            indices = []
+            for pose in result.waypoint_poses[:len(self.route_points)]:
+                standing = pose + 1 < len(path_points) and math.dist(path_points[pose], path_points[pose + 1]) < 1e-9
+                indices.append(pose + 1 if standing and pose else pose)
+            self._waypoint_pose_cache = (key, indices)
+            return indices
         scale = self.units_spin.value()
         indices: list[int] = []
         cursor = 0
@@ -7207,6 +7426,11 @@ class MainWindow(QMainWindow):
         heading = math.degrees(math.atan2(y1 - y0, x1 - x0)) + (180.0 if reverse else 0.0)
         steer = path.full_stops.get(index) or 0.0
         _, size = self._vehicle_shape(path.vehicle_id, active=True)
+        if reverse and geometry is not None and self._path_check() == PARKING_CHECK:
+            # Reversing, the rear axle stands on the waypoint.
+            reach = geometry.steer_axle_m * self.units_spin.value()
+            x1 += reach * math.cos(math.radians(heading))
+            y1 += reach * math.sin(math.radians(heading))
         for item in static_vehicle_items(
             geometry, (x1, y1), heading, steer, self.units_spin.value(), rigid_size=size,
             direction=-1.0 if reverse else 1.0, outline=SELECTED_POSE_COLOR,
@@ -7742,7 +7966,9 @@ class MainWindow(QMainWindow):
             if wheelbase:
                 details += f" · wheelbase {wheelbase:.2f} m"
             max_steer = min(settings.steering_limit, getattr(geometry, "max_steer_deg", settings.steering_limit))
-            turning = (f"{settings.corner_radius:.2f} m waypoint turn radius · steering limit {max_steer:.0f}°")
+            turning = ("Parking manoeuvre, driven from waypoint to waypoint" if settings.check == PARKING_CHECK
+                       else f"{settings.corner_radius:.2f} m waypoint turn radius")
+            turning += f" · steering limit {max_steer:.0f}°"
             if wheelbase and max_steer > 0:
                 turning += f" · minimum steer-axle radius {wheelbase / math.sin(math.radians(max_steer)):.2f} m"
         else:

@@ -7,9 +7,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from openarchsp import theme
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPainterPathStroker, QPen, QTransform
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
     QButtonGroup,
     QDoubleSpinBox,
     QGraphicsItem,
@@ -540,15 +542,56 @@ class WaypointSteering:
     driven_deg: float | None  # angle the simulation reaches at this waypoint
     limit_deg: float
     heading_deg: float | None = None  # start only
+    parking: bool = False  # a parking check, where wheels can be set at every waypoint
+    arrives_reverse: bool = False  # gear of the leg that ends at this waypoint
+
+
+class ToggleSwitch(QAbstractButton):
+    """A sliding switch between two named states, the second one when checked."""
+
+    def __init__(self, off_text: str, on_text: str, color: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.off_text, self.on_text, self.color = off_text, on_text, color
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self) -> QSize:
+        metrics = self.fontMetrics()
+        return QSize(metrics.horizontalAdvance(self.off_text + self.on_text) + 84, 28)
+
+    def paintEvent(self, _event: object) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.isEnabled():
+            painter.setOpacity(0.5)
+        on, middle = self.isChecked(), self.height() / 2
+        left = self.fontMetrics().horizontalAdvance(self.off_text) + 10
+        font = painter.font()
+        for text, active, rect in (
+            (self.off_text, not on, QRectF(0, 0, left, self.height())),
+            (self.on_text, on, QRectF(left + 46, 0, self.width() - left - 46, self.height())),
+        ):
+            font.setBold(active)
+            painter.setFont(font)
+            painter.setPen(theme.tone("#f1f4f2" if active else "#9aa3a9"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+        track = QRectF(left, middle - 9, 36, 18)
+        painter.setPen(QPen(theme.tone("#ffd166"), 1.5) if self.hasFocus() else Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(self.color) if on else theme.tone("#3d7165"))
+        painter.drawRoundedRect(track, 9, 9)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(QPointF(track.right() - 9 if on else track.left() + 9, middle), 6.5, 6.5)
 
 
 class SteeringControlsPanel(QWidget):
     """Steering controls for the selected waypoint, shown in a floating, dockable window.
 
-    Every waypoint gets the panel. A waypoint that is driven through follows the
-    default mechanics; pressing Full stop makes the vehicle halt there, which
-    unlocks a gear selector and a road-wheel angle set while stopped. The start
-    and the end are always stops.
+    Every waypoint gets the panel, and so does a selected segment, for its gear.
+    A waypoint is driven through or a full stop; choosing another gear at one
+    makes it a full stop. The start and the end are always stops.
     """
 
     fullStopToggled = Signal(bool)
@@ -564,8 +607,6 @@ class SteeringControlsPanel(QWidget):
             "#steeringControls QLabel { background: transparent; }"
             "#steeringControls QToolButton { border: 1px solid #454b52; padding: 5px 10px; }"
             "#steeringControls QToolButton:checked { background: #3d7165; border-color: #8fcbb7; }"
-            "#fullStopButton { padding: 7px 10px; font-weight: 600; }"
-            f"#fullStopButton:checked {{ background: #7a2f2f; border-color: {STOP_WAYPOINT_COLOR}; color: #fff; }}"
         )
         self.setMinimumWidth(300)
         outer = QVBoxLayout(self)
@@ -590,12 +631,11 @@ class SteeringControlsPanel(QWidget):
         layout.addWidget(self.title)
         layout.addWidget(self.role_label)
 
-        self.full_stop_button = QPushButton("Full stop")
-        self.full_stop_button.setObjectName("fullStopButton")
-        self.full_stop_button.setCheckable(True)
+        self.full_stop_button = ToggleSwitch("Continuous", "Full stop", STOP_WAYPOINT_COLOR)
+        self.full_stop_button.setAccessibleName("Full stop")
         self.full_stop_button.setToolTip(
-            "Stop the vehicle at this waypoint. While stopped the gear can change and the "
-            "wheels can be turned."
+            "Continuous: the vehicle drives through this waypoint in the same gear.\n"
+            "Full stop: it halts here, and can change gear and turn its wheels."
         )
         layout.addWidget(self.full_stop_button)
 
@@ -603,10 +643,10 @@ class SteeringControlsPanel(QWidget):
         gear_layout = QHBoxLayout(self.gear_row)
         gear_layout.setContentsMargins(0, 0, 0, 0)
         gear_layout.setSpacing(0)
-        caption = QLabel("Gear")
-        caption.setMinimumWidth(92)
-        caption.setStyleSheet("color: #bbc4ca;")
-        gear_layout.addWidget(caption)
+        self.gear_caption = QLabel("Gear")
+        self.gear_caption.setMinimumWidth(92)
+        self.gear_caption.setStyleSheet("color: #bbc4ca;")
+        gear_layout.addWidget(self.gear_caption)
         self.forward_button = QToolButton()
         self.forward_button.setText("Forward")
         self.reverse_button = QToolButton()
@@ -690,30 +730,35 @@ class SteeringControlsPanel(QWidget):
         locked = state.role in ("start", "end")
         self.full_stop_button.setChecked(stopped)
         self.full_stop_button.setEnabled(not locked)
-        self.full_stop_button.setText("Full stop" + (" · path start" if state.role == "start" else
-                                                     " · path end" if state.role == "end" else ""))
+        self.full_stop_button.show()
         self.role_label.setText({
             "start": f"{state.path_name} · the vehicle starts here, stationary.",
             "end": f"{state.path_name} · the vehicle finishes here and stops.",
             "stop": f"{state.path_name} · the vehicle stops here, then sets off in the chosen gear.",
-            "through": f"{state.path_name} · driven through with the default mechanics. "
-                       "Press Full stop to stop here.",
+            "through": f"{state.path_name} · driven through without stopping. Choosing the other gear "
+                       "makes it a full stop.",
         }[state.role])
-        # Gear only exists at a stop, and the end has no leg after it.
-        self.gear_row.setVisible(stopped and state.role != "end")
+        # The gear is for the segment after the waypoint, and the end has none.
+        self.gear_row.setVisible(state.role != "end")
+        self.gear_caption.setText("Gear from here")
+        self.steering.show()
+        self.wheel_caption.show()
+        self.steer_status.show()
         self.forward_button.setChecked(not state.reverse)
         self.reverse_button.setChecked(state.reverse)
         self.steering.set_limit(state.limit_deg)
         shown = state.steer_deg if state.steer_deg is not None else (state.driven_deg or 0.0)
         self.steering.set_value(shown)
-        self.steering.setEnabled(stopped)
+        self.steering.setEnabled(stopped or state.parking)
         if state.role == "start":
             self.wheel_caption.setText("Wheels at start")
             self.steer_status.setText("Set before moving off")
             self.reset_button.hide()
-        elif stopped:
-            self.wheel_caption.setText("Wheels at stop")
-            self.steer_status.setText("Turned while stopped" if state.steer_deg is not None else "As driven")
+        elif stopped or state.parking:
+            self.wheel_caption.setText("Wheels at stop" if stopped else "Wheels here")
+            self.steer_status.setText(
+                "Set by you" if state.steer_deg is not None else "Found for you" if state.parking else "As driven")
+            self.reset_button.setText("Automatic" if state.parking else "As driven")
             self.reset_button.show()
             self.reset_button.setEnabled(state.steer_deg is not None)
         else:
@@ -725,13 +770,35 @@ class SteeringControlsPanel(QWidget):
         self.heading_row.setVisible(state.role == "start" and state.heading_deg is not None)
         if state.heading_deg is not None:
             self.set_heading(state.heading_deg)
-        self.hint.setText({
+        hint = {
             "start": "Drag the protractor ring on the drawing to turn the vehicle · Shift snaps to 15°.",
-            "stop": "Changing gear here makes a three-point-turn style manoeuvre.",
+            "stop": "",
             "end": "The wheel angle is set while stopped and changes the final pose only.",
             "through": "",
-        }[state.role])
+        }[state.role]
+        if state.parking and state.role != "start":
+            hint = ("Reached in reverse: the rear axle comes to this point." if state.arrives_reverse
+                    else "Reached driving forward: the front axle comes to this point.")
+        self.hint.setText(hint)
         self.hint.setVisible(bool(self.hint.text()))
+
+    def load_segment(self, leg: int, path_name: str, reverse: bool) -> None:
+        """Show the gear of the segment that leaves waypoint ``leg``."""
+        self.empty_label.hide()
+        self.controls.show()
+        self.title.setText(f"Segment {leg + 1} to {leg + 2}")
+        theme.set_css(self.title, "font-weight: 600; font-size: 13px; color: #e5e8eb;")
+        self.role_label.setText(f"{path_name} · the vehicle drives from waypoint {leg + 1} to {leg + 2} in this gear. "
+                                "It stops where the gear changes.")
+        self.gear_caption.setText("Gear")
+        self.gear_row.show()
+        self.forward_button.setChecked(not reverse)
+        self.reverse_button.setChecked(reverse)
+        for widget in (self.full_stop_button, self.steering, self.wheel_caption, self.steer_status,
+                       self.reset_button, self.heading_row):
+            widget.hide()
+        self.hint.setText("Drag the segment on the drawing to move it with its two waypoints.")
+        self.hint.show()
 
     def set_heading(self, heading_deg: float) -> None:
         self.heading.blockSignals(True)
@@ -947,6 +1014,10 @@ class HitPathItem(QGraphicsPathItem):
             shape.addPath(self.path())
         return shape
 
+    def halo_path(self) -> QPainterPath:
+        """What is lit up when it is selected."""
+        return self.path()
+
     def paint(self, painter: QPainter, option, widget=None) -> None:
         if self.isSelected():
             halo = QPen(theme.tone("#ffd166"))
@@ -956,11 +1027,91 @@ class HitPathItem(QGraphicsPathItem):
             painter.setOpacity(0.55)
             painter.setPen(halo)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(self.path())
+            painter.drawPath(self.halo_path())
             painter.restore()
         painter.setPen(self.pen())
         painter.setBrush(self.brush())
         painter.drawPath(self.path())
+
+
+class RouteLineItem(HitPathItem):
+    """The active path's line through its waypoints.
+
+    The first click selects the path and the next one the segment under it.
+    What is selected can then be dragged: the whole path, or one segment.
+    """
+
+    def __init__(self, points: Sequence[Point], tag: str, leg: int | None,
+                 picked: Callable[[int | None], None],
+                 dragged: Callable[[int | None, float, float, bool], None]) -> None:
+        super().__init__(QPainterPath(), tag)
+        self.leg, self.picked, self.dragged = leg, picked, dragged
+        self._pressed = self._offset = None
+        self._pressed_leg = None
+        self.set_points(points)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
+
+    def set_points(self, points: Sequence[Point]) -> None:
+        self.points = [QPointF(x, -y) for x, y in points]
+        path = QPainterPath(self.points[0])
+        for point in self.points[1:]:
+            path.lineTo(point)
+        self.setPath(path)
+
+    def leg_at(self, point: QPointF) -> int | None:
+        """The segment nearest to a point."""
+        def away(leg: int) -> float:
+            a, b = self.points[leg], self.points[leg + 1]
+            along, offset = b - a, point - a
+            length = QPointF.dotProduct(along, along)
+            share = min(1.0, max(0.0, QPointF.dotProduct(offset, along) / length)) if length > 0 else 0.0
+            gap = offset - along * share
+            return math.hypot(gap.x(), gap.y())
+        return min(range(len(self.points) - 1), key=away) if len(self.points) > 1 else None
+
+    def halo_path(self) -> QPainterPath:
+        if self.leg is None or self.leg + 1 >= len(self.points):
+            return self.path()
+        path = QPainterPath(self.points[self.leg])
+        path.lineTo(self.points[self.leg + 1])
+        return path
+
+    def mousePressEvent(self, event) -> None:
+        # Only what was selected before can be dragged, so that selecting never moves anything.
+        ready = event.button() == Qt.MouseButton.LeftButton and self.isSelected() and not event.modifiers()
+        super().mousePressEvent(event)
+        self._pressed = event.scenePos() if ready else None
+        self._pressed_leg = self.leg_at(event.scenePos())
+        self._offset = None
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        # Two quick clicks are a first and a second click.
+        self.mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._pressed is None:
+            return
+        if self._offset is None and (event.screenPos() - event.buttonDownScreenPos(Qt.MouseButton.LeftButton)
+                                     ).manhattanLength() < QApplication.startDragDistance():
+            return
+        self._offset = event.scenePos() - self._pressed
+        self.dragged(self._drag_leg(), self._offset.x(), -self._offset.y(), True)
+
+    def _drag_leg(self) -> int | None:
+        return self.leg if self.leg is not None and self.leg == self._pressed_leg else None
+
+    def mouseReleaseEvent(self, event) -> None:
+        super().mouseReleaseEvent(event)
+        pressed, offset, leg = self._pressed, self._offset, self._pressed_leg
+        self._pressed = self._offset = None
+        if pressed is None:
+            return
+        # Later, as both redraw the path and with it this item.
+        if offset is not None:
+            moved, x, y = (self.leg if self.leg == leg else None), offset.x(), -offset.y()
+            QTimer.singleShot(0, lambda: self.dragged(moved, x, y, False))
+        else:
+            QTimer.singleShot(0, lambda: self.picked(leg))
 
 
 class GripItem(QGraphicsPathItem):

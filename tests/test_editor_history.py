@@ -27,6 +27,9 @@ class EditorHistoryTests(unittest.TestCase):
         self.preferences = patch("openarchsp.app.QSettings", return_value=prefs)
         self.preferences.start()
         self.addCleanup(self.preferences.stop)
+        ask = patch("openarchsp.app.CheckDialog.ask", return_value="passage")
+        ask.start()
+        self.addCleanup(ask.stop)
         self.window = MainWindow()
         self.addCleanup(self.window.deleteLater)
         source = self.folder / "site.dxf"

@@ -117,6 +117,9 @@ class PlacementEditorTests(unittest.TestCase):
         discard = patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard)
         discard.start()
         self.addCleanup(discard.stop)
+        # The question what a new path is for would wait for an answer.
+        self.check = patch("openarchsp.app.CheckDialog.ask", return_value="passage").start()
+        self.addCleanup(patch.stopall)
         self.window = MainWindow()
         self.addCleanup(self.window.deleteLater)
         source = self.folder / "site.dxf"
@@ -266,7 +269,7 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertIn(w.snapshot_action, tabs["Export"])
         # Every group carries a section name; the vehicle section comes first on Path.
         groups = {name: [title for title, _tools in groups] for name, groups in w.ribbon_groups.items()}
-        self.assertEqual(groups["Path"], ["Vehicle", "Draw path", "Waypoints", "Paths", "Steering & analysis"])
+        self.assertEqual(groups["Path"], ["Check", "Vehicle", "Draw path", "Waypoints", "Paths", "Steering & analysis"])
         self.assertIn("Draw", groups["Site"])
         self.assertIn(w.pick_path_action, tabs["Path"])
         for action in w.sketch_actions.values():
@@ -354,7 +357,7 @@ class PlacementEditorTests(unittest.TestCase):
         self.assertIn("Waypoint 2 of 3", panel.title.text())
         self.assertFalse(panel.full_stop_button.isChecked())
         self.assertTrue(panel.full_stop_button.isEnabled())
-        self.assertTrue(panel.gear_row.isHidden())
+        self.assertFalse(panel.gear_row.isHidden())
         self.assertFalse(panel.steering.isEnabled())
         w.view.scene.clearSelection()
         self.assertTrue(panel.controls.isHidden())
@@ -378,7 +381,6 @@ class PlacementEditorTests(unittest.TestCase):
         w.finish_route()
         w._set_waypoint_focus(2)
         panel = w.steering_panel
-        self.assertTrue(panel.gear_row.isHidden())
         panel.full_stop_button.click()
         self.assertIn(2, w.active_path.full_stops)
         self.assertFalse(panel.gear_row.isHidden())
